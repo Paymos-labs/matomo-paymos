@@ -1,0 +1,40 @@
+{
+  "name": "PaymosPayments",
+  "version": "1.0.0",
+  "theme": false,
+  "category": "integration",
+  "description": "Track Paymos custodial crypto conversions (USDT, USDC, USD1, DAI, gold-backed XAUT; 13 networks) and verify Paymos webhooks in Matomo.",
+  "require": {
+    "matomo": ">=5.0.0-b1,<6.0.0-b1",
+    "php": ">=8.1.0"
+  },
+  "authors": [
+    {
+      "name": "Paymos Labs",
+      "email": "support@paymos.io",
+      "homepage": "https://paymos.io"
+    }
+  ],
+  "support": {
+    "email": "support@paymos.io",
+    "issues": "https://github.com/Paymos-labs/matomo-paymos/issues",
+    "source": "https://github.com/Paymos-labs/matomo-paymos",
+    "docs": "https://paymos.io/docs/webhooks"
+  },
+  "homepage": "https://paymos.io",
+  "license": "MIT",
+  "keywords": [
+    "ecommerce",
+    "payments",
+    "crypto",
+    "stablecoins",
+    "webhooks",
+    "paymos"
+  ],
+  "archive": {
+    "exclude": [
+      "/.github",
+      "/tests"
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "PaymosPayments": {
+    "PluginDescription": "Track Paymos custodial crypto conversions (USDT, USDC, USD1, DAI, gold-backed XAUT; 13 networks) and verify Paymos webhooks in Matomo.",
+    "ApiKeyTitle": "Paymos API Key",
+    "ApiKeyDescription": "Your Paymos Payment API key (pk_test_* for Sandbox or pk_live_* for Production). Both environments use https://api.paymos.io.",
+    "ApiSecretTitle": "Paymos API Secret",
+    "ApiSecretDescription": "Your Paymos HMAC-SHA256 signing secret paired with the API key above. Masked in the Matomo UI.",
+    "ProjectIdTitle": "Paymos Project ID",
+    "ProjectIdDescription": "Default Paymos project identifier (for example, prj_...) used when creating invoices.",
+    "WebhookSecretTitle": "Paymos Webhook Secret",
+    "WebhookSecretDescription": "Signing secret (whsec_...) configured in Paymos Dashboard -> Developer -> Webhooks for X-Webhook-Signature verification.",
+    "BaseUrlTitle": "Paymos API Base URL",
+    "BaseUrlDescription": "Canonical Paymos API endpoint. Keep https://api.paymos.io for both Sandbox and Production.",
+    "SiteIdTitle": "Default Matomo Site ID",
+    "SiteIdDescription": "Matomo measurable site ID (idsite) that receives mapped Paymos e-commerce order conversions.",
+    "InvalidApiKeyError": "Paymos API key must not contain whitespace or control characters.",
+    "InvalidApiSecretError": "Paymos API secret must not contain whitespace or control characters.",
+    "InvalidProjectIdError": "Paymos Project ID must be 4-128 characters using letters, digits, underscores, or hyphens.",
+    "InvalidWebhookSecretError": "Paymos webhook secret must not contain whitespace or control characters.",
+    "InvalidBaseUrlError": "Paymos API Base URL must be a valid public https:// origin without path, query, or credentials (for example, https://api.paymos.io).",
+    "InvalidSiteIdError": "Matomo Site ID must be a positive integer."
+  }
+}

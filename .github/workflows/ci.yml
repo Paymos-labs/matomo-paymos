@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+      - name: Validate plugin.json and lang/en.json schema
+        run: |
+          php -r '
+            $manifest = json_decode(file_get_contents("plugin.json"), true, 512, JSON_THROW_ON_ERROR);
+            foreach (["name", "version", "description", "category", "require", "authors", "support", "homepage", "license", "keywords", "archive"] as $key) {
+              if (!array_key_exists($key, $manifest)) {
+                fwrite(STDERR, "Missing plugin.json key: {$key}\n");
+                exit(1);
+              }
+            }
+            if (($manifest["theme"] ?? null) !== false) {
+              fwrite(STDERR, "Expected theme=false in plugin.json\n");
+              exit(1);
+            }
+            if (!is_string($manifest["description"]) || strlen($manifest["description"]) > 150) {
+              fwrite(STDERR, "plugin.json description must be <= 150 chars (got " . strlen((string) $manifest["description"]) . ")\n");
+              exit(1);
+            }
+            if (($manifest["require"]["matomo"] ?? "") !== ">=5.0.0-b1,<6.0.0-b1") {
+              fwrite(STDERR, "Unexpected Matomo version constraint in plugin.json\n");
+              exit(1);
+            }
+            json_decode(file_get_contents("lang/en.json"), true, 512, JSON_THROW_ON_ERROR);
+          '
+      - name: Lint PHP files
+        run: |
+          php -l PaymosPayments.php
+          php -l SystemSettings.php
+          php -l API.php
+          php -l Client/PaymosClient.php
+          php -l tests/Unit/PaymosClientTest.php
+      - name: Run conformance and unit tests
+        run: php tests/Unit/PaymosClientTest.php
