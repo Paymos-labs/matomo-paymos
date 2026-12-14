@@ -1,0 +1,33 @@
+{
+  "PaymosPayments": {
+    "PluginDescription": "Track settled Paymos stablecoin & XAUT payments and refunds as Matomo Ecommerce conversions with verified webhooks.",
+    "EnvironmentTitle": "Paymos Environment",
+    "EnvironmentSandbox": "Sandbox (pk_test_*)",
+    "EnvironmentLive": "Live / Production (pk_live_*)",
+    "EnvironmentDescription": "Select Sandbox or Live mode. Both environments share the single canonical API origin https://api.paymos.io.",
+    "ApiKeyTitle": "Paymos API Key",
+    "ApiKeyDescription": "Your Paymos Payment API key (pk_test_* for Sandbox or pk_live_* for Production). Outbound requests are locked to https://api.paymos.io.",
+    "ApiSecretTitle": "Paymos API Secret",
+    "ApiSecretDescription": "HMAC-SHA256 signing secret paired with your Paymos API key. Masked in the Matomo UI and never logged.",
+    "WebhookSecretTitle": "Primary Webhook Secret",
+    "WebhookSecretDescription": "Primary signing secret (whsec_*) from Paymos Dashboard -> Developer -> Webhooks used to verify X-Webhook-Signature.",
+    "SecondaryWebhookSecretTitle": "Secondary Webhook Secret (24h Rotation)",
+    "SecondaryWebhookSecretDescription": "Optional previous or next webhook signing secret accepted alongside the primary secret during 24-hour dual-v1 secret rotation.",
+    "WebhookToleranceTitle": "Webhook Replay Tolerance (seconds)",
+    "WebhookToleranceDescription": "Maximum allowed timestamp skew in seconds between Matomo server time and X-Webhook-Signature (default: 300).",
+    "ProjectIdTitle": "Paymos Project ID",
+    "ProjectIdDescription": "Optional Paymos project identifier (prj_*) bound to this Matomo site for invoice creation and webhook project filtering.",
+    "EnableEcommerceAttributionTitle": "Enable Ecommerce Attribution",
+    "EnableEcommerceAttributionDescription": "Track verified settled Paymos invoice payments (invoice.paid, invoice.paid_over) as Matomo Ecommerce orders (idgoal=0).",
+    "TrackRefundsTitle": "Track Completed Refunds",
+    "TrackRefundsDescription": "Record verified completed Paymos invoice refunds (withdrawal.completed with type=refund) as Matomo Ecommerce refund events.",
+    "InvalidEnvironmentError": "Paymos environment must be either sandbox or live.",
+    "InvalidApiKeyError": "Paymos API key must not contain whitespace, colons, or control characters.",
+    "InvalidApiSecretError": "Paymos API secret must not contain whitespace or control characters.",
+    "InvalidWebhookSecretError": "Paymos webhook secret must not contain whitespace or control characters.",
+    "InvalidWebhookToleranceError": "Webhook replay tolerance must be an integer between 0 and 86400 seconds.",
+    "InvalidProjectIdError": "Paymos Project ID must be 4-128 characters using letters, digits, underscores, or hyphens.",
+    "DiagnosticExtensionsLabel": "PaymosPayments PHP extensions",
+    "DiagnosticConfigLabel": "PaymosPayments configuration hygiene"
+  }
+}

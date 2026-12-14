@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, hash, json, mbstring
+          tools: phpunit:10
+
+      - name: Lint every PHP file
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            php -l "$file"
+          done < <(find . -type f -name '*.php' -not -path './vendor/*' -print0)
+
+      - name: Validate Matomo Marketplace manifest, translations, license, and cover image
+        run: |
+          php -r '
+            $manifest = json_decode(file_get_contents("plugin.json"), true, 32, JSON_THROW_ON_ERROR);
+            if (!preg_match("/^[A-Z][A-Za-z0-9]{1,59}$/", (string) ($manifest["name"] ?? ""))) {
+              fwrite(STDERR, "Invalid plugin.json name\n");
+              exit(1);
+            }
+            if (preg_match("/matomo|piwik|core|analytics/i", (string) $manifest["name"])) {
+              fwrite(STDERR, "plugin.json name contains forbidden Matomo Marketplace word\n");
+              exit(1);
+            }
+            if (!preg_match("/^\d+\.\d+\.\d+$/", (string) ($manifest["version"] ?? ""))) {
+              fwrite(STDERR, "plugin.json version must be strict SemVer\n");
+              exit(1);
+            }
+            if (!is_string($manifest["description"] ?? null) || strlen($manifest["description"]) > 150) {
+              fwrite(STDERR, "plugin.json description must be <= 150 chars\n");
+              exit(1);
+            }
+            if (($manifest["license"] ?? "") !== "GPL-3.0+") {
+              fwrite(STDERR, "plugin.json license must be GPL-3.0+\n");
+              exit(1);
+            }
+            if (($manifest["require"]["matomo"] ?? "") !== ">=5.0.0-b1,<6.0.0-b1" || ($manifest["require"]["php"] ?? "") !== ">=8.1.0") {
+              fwrite(STDERR, "Unexpected require constraints in plugin.json\n");
+              exit(1);
+            }
+            if (($manifest["theme"] ?? null) !== false || ($manifest["stylesheet"] ?? null) !== "") {
+              fwrite(STDERR, "Expected theme=false and empty stylesheet in plugin.json\n");
+              exit(1);
+            }
+            foreach ($manifest["keywords"] ?? [] as $kw) {
+              if (!is_string($kw) || !preg_match("/^[a-zA-Z0-9.-]+$/", $kw)) {
+                fwrite(STDERR, "Invalid keyword in plugin.json: {$kw}\n");
+                exit(1);
+              }
+            }
+            json_decode(file_get_contents("lang/en.json"), true, 16, JSON_THROW_ON_ERROR);
+            $hdr = file_get_contents("screenshots/_cover.png", false, null, 0, 24);
+            $dims = unpack("Nwidth/Nheight", substr((string) $hdr, 16, 8));
+            if (($dims["width"] ?? 0) !== 880 || ($dims["height"] ?? 0) !== 480) {
+              fwrite(STDERR, "screenshots/_cover.png must be exact 880x480 PNG\n");
+              exit(1);
+            }
+          '
+
+      - name: Run PHPUnit 10 conformance and unit test suite
+        run: phpunit --configuration phpunit.xml.dist

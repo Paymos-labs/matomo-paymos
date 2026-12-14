@@ -1,0 +1,45 @@
+{
+  "name": "PaymosPayments",
+  "version": "1.0.0",
+  "description": "Track settled Paymos stablecoin & XAUT payments and refunds as Matomo Ecommerce conversions with verified webhooks.",
+  "keywords": [
+    "paymos",
+    "ecommerce",
+    "payments",
+    "stablecoin",
+    "crypto",
+    "usdt",
+    "usdc",
+    "webhooks"
+  ],
+  "license": "GPL-3.0+",
+  "homepage": "https://paymos.io/docs/overview",
+  "require": {
+    "matomo": ">=5.0.0-b1,<6.0.0-b1",
+    "php": ">=8.1.0"
+  },
+  "authors": [
+    {
+      "name": "Paymos Labs",
+      "email": "alex@paymos.io",
+      "homepage": "https://paymos.io"
+    }
+  ],
+  "support": {
+    "email": "support@paymos.io",
+    "issues": "https://github.com/Paymos-labs/matomo-paymos/issues",
+    "source": "https://github.com/Paymos-labs/matomo-paymos",
+    "docs": "https://paymos.io/docs/overview"
+  },
+  "category": "integration",
+  "theme": false,
+  "stylesheet": "",
+  "archive": {
+    "exclude": [
+      "/.github",
+      "/.gitignore",
+      "/tests",
+      "/phpunit.xml.dist"
+    ]
+  }
+}
