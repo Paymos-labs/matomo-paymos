@@ -31,6 +31,12 @@ interface DeduplicationStore
     public function claim(string $key, int $ttlSeconds = 604800, ?int $now = null): bool;
 
     /**
+     * Release a previously claimed deduplication key (used when downstream tracking fails
+     * so Paymos webhook retries can re-process the delivery).
+     */
+    public function release(string $key): void;
+
+    /**
      * Return the number of currently tracked entries.
      */
     public function count(): int;

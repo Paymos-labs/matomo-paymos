@@ -101,12 +101,15 @@ final class Signer
             );
         }
         $cleanTimestamp = trim($timestamp);
-        if ($cleanTimestamp === '' || !ctype_digit($cleanTimestamp)) {
+        if (
+            preg_match('/^[1-9][0-9]*$/', $cleanTimestamp) !== 1
+            || filter_var($cleanTimestamp, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false
+        ) {
             throw PaymosException::fromCode(
                 400,
                 'invalid_timestamp',
                 'Invalid Request Timestamp',
-                'Request timestamp must be a positive Unix epoch string in seconds.'
+                'Request timestamp must be a positive Unix epoch integer in seconds without leading zeros.'
             );
         }
 
@@ -120,12 +123,20 @@ final class Signer
             );
         }
 
-        if ($path === '' || !str_starts_with($path, '/') || preg_match('/[\x00-\x1F\x7F\s]/', $path) === 1) {
+        if (
+            $path === ''
+            || !str_starts_with($path, '/')
+            || str_contains($path, '?')
+            || str_contains($path, '#')
+            || preg_match('/[\x00-\x1F\x7F\s\\\\]/', $path) === 1
+            || preg_match('#(?:^|/)\.\.?(?:/|$)#', $path) === 1
+            || preg_match('/%(?:2e|2f|5c|00|0a|0d)/i', $path) === 1
+        ) {
             throw PaymosException::fromCode(
                 400,
                 'invalid_path',
                 'Invalid Request Path',
-                'Request path must start with "/" and must not contain whitespace or control characters.'
+                'Request path must start with "/" and must not contain query/fragment delimiters, traversal segments, whitespace, or control characters.'
             );
         }
 
@@ -190,12 +201,20 @@ final class Signer
             );
         }
         $cleanKey = trim($apiKey);
-        if ($cleanKey === '') {
+        if (Constants::isWidgetKey($cleanKey)) {
+            throw PaymosException::fromCode(
+                400,
+                'widget_key_not_allowed',
+                'Invalid API Key',
+                'Widget keys (wgt_*) cannot be used for Paymos Merchant API HMAC signing.'
+            );
+        }
+        if (!Constants::isValidApiKeyFormat($cleanKey)) {
             throw PaymosException::fromCode(
                 400,
                 'invalid_api_key',
                 'Invalid API Key',
-                'Paymos API key is required and must not contain whitespace, colons, or control characters.'
+                'Paymos API key must use a canonical pk_live_, pk_test_, rk_live_, or rk_test_ prefix.'
             );
         }
 

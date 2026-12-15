@@ -13,6 +13,7 @@ declare(strict_types=1);
 
 namespace Piwik\Plugins\PaymosPayments\Diagnostic;
 
+use Piwik\Piwik;
 use Piwik\Plugins\Diagnostics\Diagnostic\Diagnostic;
 use Piwik\Plugins\Diagnostics\Diagnostic\DiagnosticResult;
 use Piwik\Plugins\PaymosPayments\Lib\Constants;
@@ -115,14 +116,15 @@ class PaymosDiagnostic implements Diagnostic
         }
 
         if ($apiKey !== '') {
-            $isTestKey = str_starts_with($apiKey, 'pk_test_') || str_starts_with($apiKey, 'rk_test_');
-            $isLiveKey = str_starts_with($apiKey, 'pk_live_') || str_starts_with($apiKey, 'rk_live_');
-            if ($environment === 'live' && $isTestKey) {
+            $classification = Constants::classifyApiKey($apiKey);
+            if (Constants::isWidgetKey($apiKey)) {
+                $warnings[] = 'Widget keys (wgt_*) cannot be used with the Paymos Merchant API.';
+            } elseif ($classification === null) {
+                $warnings[] = 'API key does not use a canonical Paymos pk_live_, pk_test_, rk_live_, or rk_test_ prefix.';
+            } elseif ($environment === 'live' && $classification['environment'] === 'sandbox') {
                 $warnings[] = 'Environment is set to live, but a sandbox (test) API key prefix is configured.';
-            } elseif ($environment === 'sandbox' && $isLiveKey) {
+            } elseif ($environment === 'sandbox' && $classification['environment'] === 'live') {
                 $warnings[] = 'Environment is set to sandbox, but a live API key prefix is configured.';
-            } elseif (!$isTestKey && !$isLiveKey) {
-                $warnings[] = 'API key does not use a canonical Paymos pk_live_ or pk_test_ prefix.';
             }
         }
 
@@ -151,6 +153,13 @@ class PaymosDiagnostic implements Diagnostic
     {
         if ($this->translator !== null) {
             $translated = $this->translator->translate($key);
+            if (is_string($translated) && $translated !== '' && $translated !== $key) {
+                return $translated;
+            }
+        }
+
+        if (class_exists(Piwik::class)) {
+            $translated = Piwik::translate($key);
             if (is_string($translated) && $translated !== '' && $translated !== $key) {
                 return $translated;
             }

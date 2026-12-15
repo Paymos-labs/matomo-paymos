@@ -14,14 +14,16 @@ declare(strict_types=1);
 namespace Piwik\Plugins\PaymosPayments\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Piwik\Option;
 use Piwik\Plugins\PaymosPayments\Lib\EcommerceMapper;
 use Piwik\Plugins\PaymosPayments\Lib\InMemoryDeduplicationStore;
 use Piwik\Plugins\PaymosPayments\Lib\MatomoOptionDeduplicationStore;
 use Piwik\Plugins\PaymosPayments\Lib\PaymosException;
+use RuntimeException;
 
 final class EcommerceMapperAndDedupTest extends TestCase
 {
-    public function testMapsSettledInvoicePaidWithCustomDimensions(): void
+    public function testMapsSettledInvoicePaidWithBotsCidCdtGuardAndCustomDimensions(): void
     {
         $mapper = new EcommerceMapper();
         $event = [
@@ -53,10 +55,11 @@ final class EcommerceMapperAndDedupTest extends TestCase
         ];
 
         $mapped = $mapper->mapEvent($event, 3, [
+            'now' => 1739281230,
             'customDimensions' => [
-                'asset' => 1,
+                'currency' => 1,
                 'network' => 2,
-                'invoice_id' => 3,
+                'payment_status' => 3,
                 'environment' => 4,
             ],
         ]);
@@ -69,17 +72,44 @@ final class EcommerceMapperAndDedupTest extends TestCase
         $params = $mapped['tracking_params'];
         self::assertSame(3, $params['idsite']);
         self::assertSame(1, $params['rec']);
+        self::assertSame(1, $params['bots']);
         self::assertSame(0, $params['idgoal']);
         self::assertSame('order-12345', $params['ec_id']);
         self::assertSame('100.00', $params['revenue']);
         self::assertSame('100.00', $params['ec_st']);
         self::assertSame('customer-67890', $params['uid']);
+        self::assertArrayNotHasKey('cid', $params);
         self::assertSame('2025-02-11 13:40:00', $params['cdt']);
         self::assertSame('https://checkout.paymos.io/invoice/inv_5CcyDYmMUGtzYL10q0Iimr', $params['url']);
         self::assertSame('USDT', $params['dimension1']);
         self::assertSame('TRC20', $params['dimension2']);
-        self::assertSame('inv_5CcyDYmMUGtzYL10q0Iimr', $params['dimension3']);
+        self::assertSame('paid', $params['dimension3']);
         self::assertSame('live', $params['dimension4']);
+
+        // Without client_id, deterministic 16-hex cid is derived from siteId + ecId
+        $noUidEvent = $event;
+        unset($noUidEvent['data']['order']['client_id']);
+        $mappedNoUid = $mapper->mapEvent($noUidEvent, 3, ['now' => 1739281230]);
+        self::assertIsArray($mappedNoUid);
+        self::assertArrayNotHasKey('uid', $mappedNoUid['tracking_params']);
+        self::assertSame(
+            substr(hash('sha256', 'paymos:3:order-12345'), 0, 16),
+            $mappedNoUid['tracking_params']['cid']
+        );
+        self::assertMatchesRegularExpression('/^[0-9a-f]{16}$/', (string) $mappedNoUid['tracking_params']['cid']);
+
+        // Historical timestamp older than 3600s omits cdt on unauthenticated tracking requests,
+        // unless allowHistoricalCdt is explicitly enabled.
+        $oldMapped = $mapper->mapEvent($event, 3, ['now' => 1739281200 + 7200]);
+        self::assertIsArray($oldMapped);
+        self::assertArrayNotHasKey('cdt', $oldMapped['tracking_params']);
+
+        $historicalAllowed = $mapper->mapEvent($event, 3, [
+            'now' => 1739281200 + 7200,
+            'allowHistoricalCdt' => true,
+        ]);
+        self::assertIsArray($historicalAllowed);
+        self::assertSame('2025-02-11 13:40:00', $historicalAllowed['tracking_params']['cdt']);
 
         $items = json_decode((string) $params['ec_items'], true, 16, JSON_THROW_ON_ERROR);
         self::assertCount(1, $items);
@@ -90,6 +120,7 @@ final class EcommerceMapperAndDedupTest extends TestCase
 
         $query = EcommerceMapper::buildTrackingQuery($params);
         self::assertStringContainsString('idgoal=0', $query);
+        self::assertStringContainsString('bots=1', $query);
         self::assertStringContainsString('ec_id=order-12345', $query);
     }
 
@@ -119,13 +150,44 @@ final class EcommerceMapperAndDedupTest extends TestCase
             ],
         ];
 
-        $mapped = $mapper->mapEvent($event, 1);
+        $mapped = $mapper->mapEvent($event, 1, ['now' => 1700000010]);
         self::assertIsArray($mapped);
         self::assertSame('55.25', $mapped['tracking_params']['revenue']);
+        self::assertSame(1, $mapped['tracking_params']['bots']);
         self::assertSame('Paymos Payment Confirmed (Overpaid)', $mapped['tracking_params']['action_name']);
+
+        // When trackOverpaidAsPaid is false, overpaid invoice does not emit an Ecommerce order
+        self::assertNull($mapper->mapEvent($event, 1, ['trackOverpaidAsPaid' => false]));
     }
 
-    public function testMapsLatePaymentAsNoteByDefaultAndOrderWhenOptedIn(): void
+    public function testIgnoresNonSettledAndCancelledInvoiceEvents(): void
+    {
+        $mapper = new EcommerceMapper();
+        foreach ([
+            'invoice.awaiting_payment',
+            'invoice.confirming',
+            'invoice.underpaid_waiting',
+            'invoice.underpaid',
+            'invoice.expired',
+            'invoice.cancelled',
+            'payment_channel.deposit.confirmed',
+        ] as $eventType) {
+            $event = [
+                'event_id' => 'evt_skip_' . md5($eventType),
+                'event_type' => $eventType,
+                'version' => 1,
+                'occurred_at' => 1700000000,
+                'data' => [
+                    'invoice_id' => 'inv_skip_1',
+                    'status' => 'expired',
+                    'order' => ['external_id' => 'ord-skip', 'amount' => '50.00', 'currency' => 'USD'],
+                ],
+            ];
+            self::assertNull($mapper->mapEvent($event, 1), "Event {$eventType} must not emit Ecommerce revenue.");
+        }
+    }
+
+    public function testMapsLatePaymentAndFailsClosedOnMalformedLateAmount(): void
     {
         $mapper = new EcommerceMapper();
         $event = [
@@ -143,24 +205,41 @@ final class EcommerceMapperAndDedupTest extends TestCase
             ],
         ];
 
-        // Default: note-only event without idgoal=0
-        $note = $mapper->mapEvent($event, 1);
+        // Default: note-only event without idgoal=0, with bots=1 and deterministic cid
+        $note = $mapper->mapEvent($event, 1, ['now' => 1700003610]);
         self::assertIsArray($note);
         self::assertSame('late_payment_note', $note['kind']);
         self::assertArrayNotHasKey('idgoal', $note['tracking_params']);
+        self::assertSame(1, $note['tracking_params']['bots']);
         self::assertSame('invoice.paid_late', $note['tracking_params']['e_a']);
+        self::assertSame('42.00', $note['tracking_params']['e_v']);
         self::assertSame(gmdate('Y-m-d H:i:s', 1700003600), $note['tracking_params']['cdt']);
+        self::assertSame(EcommerceMapper::deriveVisitorId(1, 'ord-late-1'), $note['tracking_params']['cid']);
 
         // Explicit opt-in: dedicated Ecommerce order
-        $order = $mapper->mapEvent($event, 1, ['trackLatePaymentsAsOrder' => true]);
+        $order = $mapper->mapEvent($event, 1, ['trackLatePaymentsAsOrder' => true, 'now' => 1700003610]);
         self::assertIsArray($order);
         self::assertSame('ecommerce_order', $order['kind']);
         self::assertSame(0, $order['tracking_params']['idgoal']);
+        self::assertSame(1, $order['tracking_params']['bots']);
         self::assertSame('ord-late-1-late', $order['tracking_params']['ec_id']);
         self::assertSame('42.00', $order['tracking_params']['revenue']);
+
+        // Fail closed on negative, zero, NaN, or malformed payment.paid in late payment note
+        foreach (['-5.00', '0', 'NaN', 'bad_amt'] as $badPaid) {
+            $badLate = $event;
+            $badLate['data']['payment']['paid'] = $badPaid;
+            try {
+                $mapper->mapEvent($badLate, 1, ['now' => 1700003610]);
+                self::fail("Expected PaymosException for malformed late payment amount: {$badPaid}");
+            } catch (PaymosException $e) {
+                self::assertSame(400, $e->problem->status);
+                self::assertSame('invalid_amount', $e->problem->code);
+            }
+        }
     }
 
-    public function testMapsCompletedInvoiceRefundAndIgnoresOrdinaryWithdrawals(): void
+    public function testMapsCompletedInvoiceRefundWithoutDuplicateZeroDollarOrder(): void
     {
         $mapper = new EcommerceMapper();
         $refundEvent = [
@@ -186,18 +265,19 @@ final class EcommerceMapperAndDedupTest extends TestCase
 
         $mapped = $mapper->mapEvent($refundEvent, 2, [
             'trackRefunds' => true,
-            'updateOrderOnFullRefund' => true,
+            'now' => 1767225950,
             'customDimensions' => ['refund_mode' => 5],
         ]);
         self::assertIsArray($mapped);
         self::assertSame('refund_event', $mapped['kind']);
         self::assertSame('evt:evt_refund_1', $mapped['deduplication_key']);
+        self::assertSame(1, $mapped['tracking_params']['bots']);
+        self::assertSame('Paymos Ecommerce', $mapped['tracking_params']['e_c']);
         self::assertSame('Refund Completed', $mapped['tracking_params']['e_a']);
         self::assertSame('100.00', $mapped['tracking_params']['e_v']);
         self::assertSame('full', $mapped['tracking_params']['dimension5']);
-        self::assertArrayHasKey('order_adjustment_params', $mapped);
-        self::assertSame(0, $mapped['order_adjustment_params']['idgoal']);
-        self::assertSame('0.00', $mapped['order_adjustment_params']['revenue']);
+        self::assertArrayNotHasKey('order_adjustment_params', $mapped);
+        self::assertArrayNotHasKey('idgoal', $mapped['tracking_params']);
 
         // Disabled via measurable setting
         self::assertNull($mapper->mapEvent($refundEvent, 2, ['trackRefunds' => false]));
@@ -237,7 +317,7 @@ final class EcommerceMapperAndDedupTest extends TestCase
             ];
 
             try {
-                $mapper->mapEvent($event, 1);
+                $mapper->mapEvent($event, 1, ['now' => 1700000010]);
                 self::fail("Expected PaymosException for invalid amount: {$badAmount}");
             } catch (PaymosException $e) {
                 self::assertSame(400, $e->problem->status);
@@ -246,22 +326,51 @@ final class EcommerceMapperAndDedupTest extends TestCase
         }
     }
 
-    public function testBoundedInMemoryAndMatomoOptionDeduplicationStores(): void
+    public function testBoundedInMemoryAndLockGuardedMatomoOptionDeduplicationStores(): void
     {
         $mem = new InMemoryDeduplicationStore(2);
         self::assertTrue($mem->claim('evt:1', 60, 1000));
         self::assertFalse($mem->claim('evt:1', 60, 1030));
         self::assertTrue($mem->has('evt:1', 1030));
-        self::assertFalse($mem->has('evt:1', 1061)); // expired
-        self::assertTrue($mem->claim('evt:1', 60, 1061)); // reclaimable after TTL
+        $mem->release('evt:1');
+        self::assertFalse($mem->has('evt:1', 1030));
+        self::assertTrue($mem->claim('evt:1', 60, 1030));
+        self::assertFalse($mem->has('evt:1', 1091)); // expired
+        self::assertTrue($mem->claim('evt:1', 60, 1091)); // reclaimable after TTL
 
         // Capacity bound evicts oldest when full
-        self::assertTrue($mem->claim('evt:2', 60, 1061));
-        self::assertTrue($mem->claim('evt:3', 60, 1061));
+        self::assertTrue($mem->claim('evt:2', 60, 1091));
+        self::assertTrue($mem->claim('evt:3', 60, 1091));
         self::assertSame(2, $mem->count());
 
-        // Matomo option-backed store adapter
+        // Matomo option-backed store adapter with concurrency lock acquisition & guaranteed unlock
         $backing = [];
+        $lockEvents = [];
+        $fakeLock = new class ($lockEvents) {
+            /** @var list<string> */
+            private array $events;
+
+            /** @param list<string> $events */
+            public function __construct(array &$events)
+            {
+                $this->events = &$events;
+            }
+
+            public function acquireLock(string $id, int $ttl): bool
+            {
+                $this->events[] = 'acquire:' . $id . ':' . $ttl;
+
+                return true;
+            }
+
+            public function unlock(): bool
+            {
+                $this->events[] = 'unlock';
+
+                return true;
+            }
+        };
+
         $optStore = new MatomoOptionDeduplicationStore(
             'PaymosPayments.TestEvents',
             10,
@@ -270,12 +379,97 @@ final class EcommerceMapperAndDedupTest extends TestCase
             },
             static function (string $name, string $val) use (&$backing): void {
                 $backing[$name] = $val;
-            }
+            },
+            static fn(): object => $fakeLock
         );
 
         self::assertTrue($optStore->claim('evt:opt-1', 300, 2000));
         self::assertFalse($optStore->claim('evt:opt-1', 300, 2100));
         self::assertTrue($optStore->has('evt:opt-1', 2100));
+        $optStore->release('evt:opt-1');
+        self::assertFalse($optStore->has('evt:opt-1', 2100));
+        self::assertTrue($optStore->claim('evt:opt-1', 300, 2100));
         self::assertArrayHasKey('PaymosPayments.TestEvents', $backing);
+
+        // Lock acquired and unlocked around every claim() and release()
+        self::assertSame([
+            'acquire:PaymosPayments.TestEvents:15',
+            'unlock',
+            'acquire:PaymosPayments.TestEvents:15',
+            'unlock',
+            'acquire:PaymosPayments.TestEvents:15',
+            'unlock',
+            'acquire:PaymosPayments.TestEvents:15',
+            'unlock',
+        ], $lockEvents);
+
+        // Default Option reader clears cached option before reading to prevent stale singleton cache
+        Option::resetTestState();
+        $defaultStore = new MatomoOptionDeduplicationStore('PaymosPayments.LiveCacheTest', 10);
+        self::assertTrue($defaultStore->claim('evt:live-1', 300, 3000));
+        self::assertFalse($defaultStore->claim('evt:live-1', 300, 3050));
+        self::assertContains('PaymosPayments.LiveCacheTest', Option::$clearedOptions);
+        self::assertGreaterThan(1, count(Option::$clearedOptions));
+
+        // Lock::execute() retry path: succeeds cleanly AND propagates callback exceptions untouched (NOT wrapped as 503)
+        $executeCalls = [];
+        $retryingLock = new class ($executeCalls) {
+            /** @var list<string> */
+            private array $calls;
+
+            /** @param list<string> $calls */
+            public function __construct(array &$calls)
+            {
+                $this->calls = &$calls;
+            }
+
+            public function execute(string $id, callable $callback): mixed
+            {
+                $this->calls[] = 'execute:' . $id;
+
+                return $callback();
+            }
+        };
+
+        $throwingWriterStore = new MatomoOptionDeduplicationStore(
+            'PaymosPayments.ExecTest',
+            10,
+            static fn(): string|false => false,
+            static function (): void {
+                throw new RuntimeException('DB write error inside callback');
+            },
+            static fn(): object => $retryingLock
+        );
+        try {
+            $throwingWriterStore->claim('evt:boom', 300, 3000);
+            self::fail('Expected RuntimeException from callback to propagate untouched.');
+        } catch (RuntimeException $e) {
+            self::assertSame('DB write error inside callback', $e->getMessage());
+            self::assertFalse($e instanceof PaymosException, 'Callback error must NOT be misclassified as 503 dedup_lock_unavailable.');
+        }
+        self::assertSame(['execute:PaymosPayments.ExecTest'], $executeCalls);
+
+        // Lock::execute() acquisition timeout throws 503 dedup_lock_unavailable
+        $timeoutLock = new class () {
+            public function execute(string $id, callable $callback): mixed
+            {
+                throw new RuntimeException('MaxNumberOfAttemptsReached');
+            }
+        };
+        $timeoutStore = new MatomoOptionDeduplicationStore(
+            'PaymosPayments.TimeoutTest',
+            10,
+            static fn(): string|false => false,
+            static function (): void {
+            },
+            static fn(): object => $timeoutLock
+        );
+        try {
+            $timeoutStore->claim('evt:timeout', 300, 3000);
+            self::fail('Expected 503 dedup_lock_unavailable when Lock::execute() times out.');
+        } catch (PaymosException $e) {
+            self::assertSame(503, $e->problem->status);
+            self::assertSame('dedup_lock_unavailable', $e->problem->code);
+        }
     }
 }

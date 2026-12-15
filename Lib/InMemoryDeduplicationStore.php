@@ -81,6 +81,12 @@ final class InMemoryDeduplicationStore implements DeduplicationStore
         return true;
     }
 
+    public function release(string $key): void
+    {
+        $normalized = self::normalizeKey($key);
+        unset($this->entries[$normalized]);
+    }
+
     public function count(): int
     {
         return count($this->entries);

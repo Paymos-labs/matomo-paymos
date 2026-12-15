@@ -93,6 +93,19 @@ final class ProblemDetails
     }
 
     /**
+     * Canonical generic 401 problem response with zero secret-presence or failure-reason oracle.
+     */
+    public static function invalidSignature(): self
+    {
+        return new self(
+            401,
+            'invalid_webhook_signature',
+            'Unauthorized',
+            'Webhook signature verification failed.'
+        );
+    }
+
+    /**
      * Parse an upstream RFC 9457 Problem Details response body safely with redaction.
      */
     public static function fromApiResponse(int $status, string $rawBody, ?string $instance = null): self
@@ -162,29 +175,7 @@ final class ProblemDetails
      */
     public static function redactSecrets(string $text): string
     {
-        if ($text === '') {
-            return '';
-        }
-
-        $clean = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $text) ?? $text;
-        $clean = str_replace(["\r", "\n"], ' ', $clean);
-
-        $patterns = [
-            '/\b(?:pk|sk|rk|rs)_(?:live|test)_[A-Za-z0-9._-]+\b/i' => '[REDACTED_CREDENTIAL]',
-            '/\bwhsec_[A-Za-z0-9._-]+\b/i' => '[REDACTED_WEBHOOK_SECRET]',
-            '/HMAC-SHA256\s+[^\s,;]+/i' => 'HMAC-SHA256 [REDACTED]',
-            '/\bv1=[0-9a-fA-F]{32,128}\b/' => 'v1=[REDACTED]',
-            '/\b(api[_-]?secret|webhook[_-]?secret|secret)\s*[:=]\s*[^\s,;]+/i' => '$1=[REDACTED]',
-        ];
-
-        foreach ($patterns as $pattern => $replacement) {
-            $replaced = preg_replace($pattern, $replacement, $clean);
-            if ($replaced !== null) {
-                $clean = $replaced;
-            }
-        }
-
-        return $clean;
+        return SecretRedactor::redact($text);
     }
 
     /**
@@ -224,15 +215,32 @@ final class ProblemDetails
     /**
      * Security-hardened RFC 9457 HTTP response headers.
      *
+     * @param array<string, string> $extraHeaders
      * @return array<string, string>
      */
-    public static function responseHeaders(): array
+    public static function responseHeaders(array $extraHeaders = []): array
     {
-        return [
+        $headers = [
             'Content-Type' => 'application/problem+json; charset=utf-8',
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'no-store',
         ];
+
+        foreach ($extraHeaders as $name => $value) {
+            $cleanName = trim((string) $name);
+            $cleanValue = trim((string) $value);
+            if (
+                $cleanName === ''
+                || preg_match('/[\r\n\0]/', $cleanName) === 1
+                || preg_match('/[\r\n\0]/', $cleanValue) === 1
+                || strtolower($cleanName) === 'content-type'
+            ) {
+                continue;
+            }
+            $headers[$cleanName] = $cleanValue;
+        }
+
+        return $headers;
     }
 
     public static function defaultCodeForStatus(int $status): string

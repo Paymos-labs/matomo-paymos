@@ -20,7 +20,7 @@ namespace Piwik\Plugins\PaymosPayments\Lib;
 final class Constants
 {
     public const PLUGIN_NAME = 'PaymosPayments';
-    public const PLUGIN_VERSION = '1.0.0';
+    public const PLUGIN_VERSION = '5.0.0';
 
     /**
      * Single canonical API origin shared by Live (pk_live_*, rk_live_*)
@@ -33,19 +33,27 @@ final class Constants
     public const PROBLEM_TYPE_BASE = 'https://paymos.io/docs/errors/codes#';
 
     public const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
-    public const MAX_WEBHOOK_TOLERANCE_SECONDS = 86400;
+    public const MIN_WEBHOOK_TOLERANCE_SECONDS = 1;
+    public const MAX_WEBHOOK_TOLERANCE_SECONDS = 3600;
 
-    /** Maximum accepted incoming webhook body size (256 KiB). */
-    public const MAX_WEBHOOK_BODY_BYTES = 262144;
+    /**
+     * Maximum age (seconds) for emitting Matomo Tracking API `cdt` on unauthenticated
+     * tracking requests without tripping Matomo's
+     * `tracking_requests_require_authentication_when_custom_timestamp_newer_than` gate.
+     */
+    public const MAX_UNAUTHENTICATED_CDT_AGE_SECONDS = 3600;
 
-    /** Maximum accepted API response size (4 MiB). */
-    public const MAX_API_RESPONSE_BYTES = 4194304;
+    /** Maximum accepted incoming webhook body size (2 MiB). */
+    public const MAX_WEBHOOK_BODY_BYTES = 2097152;
+
+    /** Maximum accepted API response size (2 MiB). */
+    public const MAX_API_RESPONSE_BYTES = 2097152;
 
     /** Maximum JSON nesting depth to prevent stack/CPU exhaustion. */
     public const MAX_JSON_DEPTH = 32;
 
     /** Maximum v1 signatures parsed per X-Webhook-Signature header. */
-    public const MAX_WEBHOOK_SIGNATURES_PER_HEADER = 8;
+    public const MAX_WEBHOOK_SIGNATURES_PER_HEADER = 10;
 
     public const DEFAULT_HTTP_TIMEOUT_SECONDS = 15;
     public const MIN_HTTP_TIMEOUT_SECONDS = 5;
@@ -319,6 +327,54 @@ final class Constants
         return in_array(trim($eventType), self::WEBHOOK_EVENT_TYPES, true);
     }
 
+    public static function isWidgetKey(string $apiKey): bool
+    {
+        return str_starts_with(trim($apiKey), 'wgt_');
+    }
+
+    public static function isValidApiKeyFormat(string $apiKey): bool
+    {
+        return self::classifyApiKey($apiKey) !== null;
+    }
+
+    public static function isPaymentApiKey(string $apiKey): bool
+    {
+        $info = self::classifyApiKey($apiKey);
+
+        return $info !== null && $info['role'] === 'payment';
+    }
+
+    public static function isPayoutApiKey(string $apiKey): bool
+    {
+        $info = self::classifyApiKey($apiKey);
+
+        return $info !== null && $info['role'] === 'payout';
+    }
+
+    /**
+     * Classify a Paymos Merchant API key by prefix.
+     *
+     * Accepts only canonical payment keys (`pk_live_*`, `pk_test_*`) and payout keys
+     * (`rk_live_*`, `rk_test_*`). Rejects widget keys (`wgt_*`), control characters,
+     * whitespace, colons, and unknown prefixes.
+     *
+     * @return array{role:'payment'|'payout', environment:'live'|'sandbox'}|null
+     */
+    public static function classifyApiKey(string $apiKey): ?array
+    {
+        if (preg_match('/[\x00-\x1F\x7F\s:]/', $apiKey) === 1) {
+            return null;
+        }
+        if (preg_match('/^(pk|rk)_(live|test)_[A-Za-z0-9._-]{1,128}$/', $apiKey, $matches) !== 1) {
+            return null;
+        }
+
+        return [
+            'role' => $matches[1] === 'pk' ? 'payment' : 'payout',
+            'environment' => $matches[2] === 'live' ? 'live' : 'sandbox',
+        ];
+    }
+
     public static function isAllowedCheckoutUrl(string $url): bool
     {
         $trimmed = trim($url);
@@ -355,7 +411,7 @@ final class Constants
         $decoded = $trimmed;
         for ($i = 0; $i < 3; $i++) {
             $lower = strtolower($decoded);
-            foreach (['sk_live_', 'sk_test_', 'whsec_', 'rk_live_', 'rk_test_', 'rs_live_', 'rs_test_'] as $pat) {
+            foreach (['sk_live_', 'sk_test_', 'whsec_', 'rk_live_', 'rk_test_'] as $pat) {
                 if (str_contains($lower, $pat)) {
                     return false;
                 }

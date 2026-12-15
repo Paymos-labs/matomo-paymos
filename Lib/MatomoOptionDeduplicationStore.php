@@ -14,10 +14,11 @@ declare(strict_types=1);
 namespace Piwik\Plugins\PaymosPayments\Lib;
 
 /**
- * Matomo Option-table backed bounded deduplication store.
+ * Matomo Option-table backed bounded deduplication store with Concurrency Lock protection.
  *
- * Uses \Piwik\Option::get() and \Piwik\Option::set() when running inside Matomo 5,
- * or injectable reader/writer callables for isolated unit testing.
+ * Uses \Piwik\Option::get() / \Piwik\Option::set() and \Piwik\Concurrency\Lock around
+ * read-modify-write mutations (`claim()` and `release()`) when running inside Matomo 5,
+ * or injectable reader/writer/lock callables for isolated unit testing.
  */
 final class MatomoOptionDeduplicationStore implements DeduplicationStore
 {
@@ -32,15 +33,20 @@ final class MatomoOptionDeduplicationStore implements DeduplicationStore
     /** @var callable(string, string): void */
     private $writer;
 
+    /** @var callable(): object|null */
+    private $lockFactory;
+
     /**
      * @param callable(string): (string|false)|null $reader
      * @param callable(string, string): void|null   $writer
+     * @param callable(): object|null               $lockFactory Optional factory returning a lock object with acquireLock(string, int): bool and unlock(): mixed
      */
     public function __construct(
         string $optionName = self::DEFAULT_OPTION_NAME,
         int $maxEntries = 2000,
         ?callable $reader = null,
-        ?callable $writer = null
+        ?callable $writer = null,
+        ?callable $lockFactory = null
     ) {
         $cleanName = trim($optionName);
         if ($cleanName === '' || preg_match('/^[A-Za-z0-9_.-]{3,128}$/', $cleanName) !== 1) {
@@ -66,6 +72,9 @@ final class MatomoOptionDeduplicationStore implements DeduplicationStore
             if (!class_exists('\Piwik\Option')) {
                 return false;
             }
+            if (method_exists('\Piwik\Option', 'clearCachedOption')) {
+                \Piwik\Option::clearCachedOption($name);
+            }
 
             /** @var string|false $value */
             $value = \Piwik\Option::get($name);
@@ -77,6 +86,7 @@ final class MatomoOptionDeduplicationStore implements DeduplicationStore
                 \Piwik\Option::set($name, $value);
             }
         };
+        $this->lockFactory = $lockFactory;
     }
 
     public function has(string $key, ?int $now = null): bool
@@ -101,29 +111,130 @@ final class MatomoOptionDeduplicationStore implements DeduplicationStore
 
         $normalized = self::normalizeKey($key);
         $current = $now ?? time();
-        $entries = $this->loadPruned($current);
 
-        if (isset($entries[$normalized]) && $entries[$normalized] > $current) {
-            return false;
-        }
+        return $this->withLock(function () use ($normalized, $ttlSeconds, $current): bool {
+            $entries = $this->loadPruned($current);
 
-        while (count($entries) >= $this->maxEntries) {
-            $oldestKey = array_key_first($entries);
-            if ($oldestKey === null) {
-                break;
+            if (isset($entries[$normalized]) && $entries[$normalized] > $current) {
+                return false;
             }
-            unset($entries[$oldestKey]);
-        }
 
-        $entries[$normalized] = $current + $ttlSeconds;
-        $this->persist($entries);
+            while (count($entries) >= $this->maxEntries) {
+                $oldestKey = array_key_first($entries);
+                if ($oldestKey === null) {
+                    break;
+                }
+                unset($entries[$oldestKey]);
+            }
 
-        return true;
+            $entries[$normalized] = $current + $ttlSeconds;
+            $this->persist($entries);
+
+            return true;
+        });
+    }
+
+    public function release(string $key): void
+    {
+        $normalized = self::normalizeKey($key);
+
+        $this->withLock(function () use ($normalized): void {
+            $entries = $this->loadPruned(0);
+            if (array_key_exists($normalized, $entries)) {
+                unset($entries[$normalized]);
+                $this->persist($entries);
+            }
+        });
     }
 
     public function count(): int
     {
         return count($this->loadPruned(time()));
+    }
+
+    /**
+     * Execute a read-modify-write callback guarded by Matomo's \Piwik\Concurrency\Lock
+     * (or an injected lock object in tests) so concurrent webhook retries cannot race.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    private function withLock(callable $callback): mixed
+    {
+        $lock = $this->resolveLock();
+        if ($lock === null) {
+            return $callback();
+        }
+
+        if (method_exists($lock, 'execute')) {
+            $callbackEntered = false;
+            try {
+                return $lock->execute($this->optionName, static function () use ($callback, &$callbackEntered): mixed {
+                    $callbackEntered = true;
+
+                    return $callback();
+                });
+            } catch (\Throwable $e) {
+                if ($callbackEntered) {
+                    throw $e;
+                }
+                throw PaymosException::fromCode(
+                    503,
+                    'dedup_lock_unavailable',
+                    'Service Unavailable',
+                    'Unable to acquire webhook deduplication lock.',
+                    null,
+                    null,
+                    $e
+                );
+            }
+        }
+
+        $acquired = false;
+        if (method_exists($lock, 'acquireLock')) {
+            $acquired = (bool) $lock->acquireLock($this->optionName, 15);
+        }
+        if (!$acquired) {
+            throw PaymosException::fromCode(
+                503,
+                'dedup_lock_unavailable',
+                'Service Unavailable',
+                'Unable to acquire webhook deduplication lock.'
+            );
+        }
+
+        try {
+            return $callback();
+        } finally {
+            if (method_exists($lock, 'unlock')) {
+                $lock->unlock();
+            }
+        }
+    }
+
+    private function resolveLock(): ?object
+    {
+        if ($this->lockFactory !== null) {
+            return ($this->lockFactory)();
+        }
+
+        if (
+            class_exists('\Piwik\Concurrency\Lock')
+            && class_exists('\Piwik\Container\StaticContainer')
+            && interface_exists('\Piwik\Concurrency\LockBackend')
+        ) {
+            try {
+                $backend = \Piwik\Container\StaticContainer::get(\Piwik\Concurrency\LockBackend::class);
+                if (is_object($backend)) {
+                    return new \Piwik\Concurrency\Lock($backend, 'PaymosPayments.Dedup.', 15);
+                }
+            } catch (\Throwable) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     /**

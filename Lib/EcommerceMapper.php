@@ -18,13 +18,20 @@ namespace Piwik\Plugins\PaymosPayments\Lib;
  *
  * Supported mappings:
  * - Settled invoice conversions (`invoice.paid`, `invoice.paid_over`) -> Matomo Ecommerce order (`idgoal=0`)
- * - Late payments (`invoice.paid_late`) -> note-only Matomo event by default (preserving Paymos canon that
- *   late payments do not mutate terminal expired/underpaid status), or opt-in Ecommerce order
- * - Completed invoice refunds (`withdrawal.completed` with `data.type === "refund"`) -> Matomo Refund event
- *   (and optional full-refund order revenue adjustment)
+ * - Late payments (`invoice.paid_late`) -> note-only Matomo Custom Event by default (preserving Paymos canon
+ *   that late payments do not mutate terminal expired/underpaid status), or opt-in Ecommerce order
+ * - Completed invoice refunds (`withdrawal.completed` with `data.type === "refund"`) -> canonical Matomo
+ *   `Paymos Ecommerce / Refund Completed` event (`e_v = refundAmount`) without creating duplicate `$0.00` orders
  *
- * Fails closed on negative, zero, NaN, infinite, or malformed amounts and derives deterministic
- * idempotent deduplication keys from verified `event_id`.
+ * Tracking attribution invariants:
+ * - Sets `bots=1` so Matomo's DeviceDetector does not drop Paymos server-to-server webhook dispatches.
+ * - Sets a deterministic 16-hex `cid` (`substr(hash('sha256', "paymos:{$siteId}:{$ecId}"), 0, 16)`) when
+ *   `uid` is absent so distinct buyers do not collapse into a single visit under Paymos's egress IP.
+ * - Guards `cdt` against Matomo's `tracking_requests_require_authentication_when_custom_timestamp_newer_than`
+ *   limit: omits `cdt` when older than `Constants::MAX_UNAUTHENTICATED_CDT_AGE_SECONDS` (3600s) unless
+ *   `allowHistoricalCdt` is explicitly enabled for authenticated / super-user contexts.
+ * - Fails closed on negative, zero, NaN, infinite, or malformed amounts and derives deterministic
+ *   idempotent deduplication keys from verified `event_id`.
  */
 final class EcommerceMapper
 {
@@ -34,15 +41,18 @@ final class EcommerceMapper
      * Returns null when the event does not produce a Matomo tracking action (for example:
      * `invoice.confirming`, `invoice.expired`, `invoice.cancelled`, `invoice.underpaid`,
      * non-refund `withdrawal.*`, `payment_channel.*`, refunds when `trackRefunds` is false,
-     * or sandbox events when `ignoreTestEvents` is true).
+     * overpaid invoices when `trackOverpaidAsPaid` is false, or sandbox events when
+     * `ignoreTestEvents` is true).
      *
      * @param array<string, mixed> $event Verified webhook envelope from WebhookVerifier::verifyAndParse()
      * @param array{
      *     enableEcommerceAttribution?: bool,
+     *     trackOverpaidAsPaid?: bool,
      *     trackRefunds?: bool,
      *     trackLatePaymentsAsOrder?: bool,
-     *     updateOrderOnFullRefund?: bool,
      *     ignoreTestEvents?: bool,
+     *     allowHistoricalCdt?: bool,
+     *     now?: int,
      *     url?: string,
      *     products?: list<array<string, mixed>>,
      *     customDimensions?: array<string, int>
@@ -53,8 +63,7 @@ final class EcommerceMapper
      *     event_type: string,
      *     deduplication_key: string,
      *     business_key: string,
-     *     tracking_params: array<string, string|int>,
-     *     order_adjustment_params?: array<string, string|int>
+     *     tracking_params: array<string, string|int>
      * }|null
      */
     public function mapEvent(array $event, int $siteId, array $options = []): ?array
@@ -102,6 +111,10 @@ final class EcommerceMapper
         }
 
         if (in_array($eventType, Constants::SETTLED_INVOICE_EVENT_TYPES, true)) {
+            if ($eventType === 'invoice.paid_over' && ($options['trackOverpaidAsPaid'] ?? true) === false) {
+                return null;
+            }
+
             return $this->mapSettledInvoice($event, $data, $eventId, $eventType, $siteId, $options);
         }
 
@@ -136,6 +149,15 @@ final class EcommerceMapper
         }
 
         return 'evt:' . $clean;
+    }
+
+    /**
+     * Derive a deterministic 16-hex Matomo visitor ID (`cid`) from siteId and order/event ID
+     * so server-to-server webhooks for distinct buyers do not collapse into one visit.
+     */
+    public static function deriveVisitorId(int $siteId, string $identifier): string
+    {
+        return substr(hash('sha256', 'paymos:' . $siteId . ':' . $identifier), 0, 16);
     }
 
     /**
@@ -236,6 +258,7 @@ final class EcommerceMapper
             'idsite' => $siteId,
             'rec' => 1,
             'apiv' => 1,
+            'bots' => 1,
             'idgoal' => 0,
             'ec_id' => Constants::safeSubstr($ecId, 255),
             'revenue' => $revenue,
@@ -246,16 +269,22 @@ final class EcommerceMapper
                 : 'Paymos Payment Confirmed',
         ];
 
+        $hasUid = false;
         if (isset($order['client_id']) && is_string($order['client_id'])) {
             $clientId = trim($order['client_id']);
             if ($clientId !== '' && preg_match('/[\x00-\x1F\x7F]/', $clientId) !== 1) {
                 $params['uid'] = Constants::safeSubstr($clientId, 200);
+                $hasUid = true;
             }
+        }
+        if (!$hasUid) {
+            $params['cid'] = self::deriveVisitorId($siteId, $ecId);
         }
 
         $timestamp = self::resolveTimestamp($data['completed_at'] ?? null, $event['occurred_at'] ?? null);
-        if ($timestamp !== null) {
-            $params['cdt'] = gmdate('Y-m-d H:i:s', $timestamp);
+        $cdt = self::resolveSafeCdt($timestamp, $options);
+        if ($cdt !== null) {
+            $params['cdt'] = $cdt;
         }
 
         $resolvedUrl = self::resolveTrackingUrl($options['url'] ?? null, $data['payment_url'] ?? null);
@@ -263,9 +292,12 @@ final class EcommerceMapper
             $params['url'] = $resolvedUrl;
         }
 
+        $paymentStatus = $eventType === 'invoice.paid_over' ? 'paid_over' : 'paid';
         $dimensionValues = [
             'asset' => $paymentAsset,
+            'currency' => $paymentAsset,
             'network' => $paymentNetwork,
+            'payment_status' => $paymentStatus,
             'invoice_id' => $invoiceId,
             'event_type' => $eventType,
             'environment' => ($data['is_test'] ?? false) === true ? 'sandbox' : 'live',
@@ -285,6 +317,8 @@ final class EcommerceMapper
     /**
      * Map `invoice.paid_late`: note-only Matomo Custom Event by default (canonical Paymos rule),
      * or opt-in dedicated Ecommerce order when `trackLatePaymentsAsOrder` is explicitly true.
+     *
+     * Fails closed on negative, zero, NaN, or malformed `payment.paid` / `order.amount` fields.
      *
      * @param array<string, mixed> $event
      * @param array<string, mixed> $data
@@ -320,17 +354,40 @@ final class EcommerceMapper
             );
         }
 
+        // Fail closed immediately on any present negative, zero, NaN, or malformed amount field.
+        foreach ([$payment['paid'] ?? null, $order['amount'] ?? null] as $candidate) {
+            if ($candidate !== null && $candidate !== '' && self::tryPositiveDecimal($candidate) === null) {
+                throw PaymosException::fromCode(
+                    400,
+                    'invalid_amount',
+                    'Invalid Amount',
+                    'Late payment webhook contains an invalid or non-positive amount.'
+                );
+            }
+        }
+
         $paymentAsset = is_string($payment['currency'] ?? null) ? strtoupper(trim($payment['currency'])) : '';
         $paymentNetwork = is_string($payment['network'] ?? null) ? strtoupper(trim($payment['network'])) : '';
         $timestamp = self::resolveTimestamp($data['paid_late_at'] ?? null, $event['occurred_at'] ?? null);
+        $cdt = self::resolveSafeCdt($timestamp, $options);
 
         $dimensionValues = [
             'asset' => $paymentAsset,
+            'currency' => $paymentAsset,
             'network' => $paymentNetwork,
+            'payment_status' => 'paid_late',
             'invoice_id' => $invoiceId,
             'event_type' => 'invoice.paid_late',
             'environment' => ($data['is_test'] ?? false) === true ? 'sandbox' : 'live',
         ];
+
+        $clientUid = null;
+        if (isset($order['client_id']) && is_string($order['client_id'])) {
+            $cleanUid = trim($order['client_id']);
+            if ($cleanUid !== '' && preg_match('/[\x00-\x1F\x7F]/', $cleanUid) !== 1) {
+                $clientUid = Constants::safeSubstr($cleanUid, 200);
+            }
+        }
 
         if (($options['trackLatePaymentsAsOrder'] ?? false) === true) {
             $revenue = self::resolveInvoiceRevenue('invoice.paid_late', $order, $payment);
@@ -347,6 +404,7 @@ final class EcommerceMapper
                 'idsite' => $siteId,
                 'rec' => 1,
                 'apiv' => 1,
+                'bots' => 1,
                 'idgoal' => 0,
                 'ec_id' => $ecId,
                 'revenue' => $revenue,
@@ -354,8 +412,13 @@ final class EcommerceMapper
                 'ec_items' => json_encode($ecItems, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
                 'action_name' => 'Paymos Payment Confirmed (Late)',
             ];
-            if ($timestamp !== null) {
-                $params['cdt'] = gmdate('Y-m-d H:i:s', $timestamp);
+            if ($clientUid !== null) {
+                $params['uid'] = $clientUid;
+            } else {
+                $params['cid'] = self::deriveVisitorId($siteId, $ecId);
+            }
+            if ($cdt !== null) {
+                $params['cdt'] = $cdt;
             }
             self::applyCustomDimensions($params, $options['customDimensions'] ?? [], $dimensionValues);
 
@@ -373,17 +436,23 @@ final class EcommerceMapper
             'idsite' => $siteId,
             'rec' => 1,
             'apiv' => 1,
+            'bots' => 1,
             'e_c' => 'Paymos',
             'e_a' => 'invoice.paid_late',
             'e_n' => Constants::safeSubstr($invoiceId !== '' ? $invoiceId : $baseId, 255),
         ];
+        if ($clientUid !== null) {
+            $params['uid'] = $clientUid;
+        } else {
+            $params['cid'] = self::deriveVisitorId($siteId, $baseId);
+        }
 
         $maybeAmount = self::tryPositiveDecimal($payment['paid'] ?? ($order['amount'] ?? null));
         if ($maybeAmount !== null) {
             $params['e_v'] = $maybeAmount;
         }
-        if ($timestamp !== null) {
-            $params['cdt'] = gmdate('Y-m-d H:i:s', $timestamp);
+        if ($cdt !== null) {
+            $params['cdt'] = $cdt;
         }
         self::applyCustomDimensions($params, $options['customDimensions'] ?? [], $dimensionValues);
 
@@ -398,7 +467,8 @@ final class EcommerceMapper
     }
 
     /**
-     * Map completed invoice refunds (`withdrawal.completed` with `data.type === "refund"`).
+     * Map completed invoice refunds (`withdrawal.completed` with `data.type === "refund"`)
+     * to a canonical Matomo `Paymos Ecommerce / Refund Completed` event.
      *
      * @param array<string, mixed> $event
      * @param array<string, mixed> $data
@@ -409,8 +479,7 @@ final class EcommerceMapper
      *     event_type: string,
      *     deduplication_key: string,
      *     business_key: string,
-     *     tracking_params: array<string, string|int>,
-     *     order_adjustment_params?: array<string, string|int>
+     *     tracking_params: array<string, string|int>
      * }|null
      */
     private function mapCompletedRefund(
@@ -428,7 +497,6 @@ final class EcommerceMapper
 
         $withdrawalId = is_string($data['withdrawal_id'] ?? null) ? trim($data['withdrawal_id']) : '';
         $invoiceId = is_string($data['invoice_id'] ?? null) ? trim($data['invoice_id']) : '';
-        $externalOrderId = is_string($data['external_order_id'] ?? null) ? trim($data['external_order_id']) : '';
 
         if ($withdrawalId === '' && $invoiceId === '') {
             throw PaymosException::fromCode(
@@ -444,25 +512,30 @@ final class EcommerceMapper
         $network = is_string($data['network'] ?? null) ? strtoupper(trim($data['network'])) : '';
         $mode = is_string($data['mode'] ?? null) ? strtolower(trim($data['mode'])) : '';
         $timestamp = self::resolveTimestamp($data['completed_at'] ?? null, $event['occurred_at'] ?? null);
+        $cdt = self::resolveSafeCdt($timestamp, $options);
 
         $eventName = $invoiceId !== '' ? $invoiceId : $withdrawalId;
         $params = [
             'idsite' => $siteId,
             'rec' => 1,
             'apiv' => 1,
+            'bots' => 1,
+            'cid' => self::deriveVisitorId($siteId, $eventName),
             'e_c' => 'Paymos Ecommerce',
             'e_a' => 'Refund Completed',
             'e_n' => Constants::safeSubstr($eventName, 255),
             'e_v' => $refundAmount,
         ];
 
-        if ($timestamp !== null) {
-            $params['cdt'] = gmdate('Y-m-d H:i:s', $timestamp);
+        if ($cdt !== null) {
+            $params['cdt'] = $cdt;
         }
 
         $dimensionValues = [
             'asset' => $asset,
+            'currency' => $asset,
             'network' => $network,
+            'payment_status' => 'refunded',
             'invoice_id' => $invoiceId,
             'withdrawal_id' => $withdrawalId,
             'refund_mode' => $mode,
@@ -471,7 +544,7 @@ final class EcommerceMapper
         ];
         self::applyCustomDimensions($params, $options['customDimensions'] ?? [], $dimensionValues);
 
-        $result = [
+        return [
             'kind' => 'refund_event',
             'event_id' => $eventId,
             'event_type' => 'withdrawal.completed',
@@ -479,29 +552,6 @@ final class EcommerceMapper
             'business_key' => 'wdr:' . ($withdrawalId !== '' ? $withdrawalId : $invoiceId),
             'tracking_params' => $params,
         ];
-
-        if (($options['updateOrderOnFullRefund'] ?? false) === true && $mode === 'full') {
-            $orderId = $invoiceId !== '' ? $invoiceId : $externalOrderId;
-            if ($orderId !== '') {
-                $adjustment = [
-                    'idsite' => $siteId,
-                    'rec' => 1,
-                    'apiv' => 1,
-                    'idgoal' => 0,
-                    'ec_id' => Constants::safeSubstr($orderId, 255),
-                    'revenue' => '0.00',
-                    'ec_st' => '0.00',
-                    'ec_items' => '[]',
-                    'action_name' => 'Paymos Full Refund Completed',
-                ];
-                if ($timestamp !== null) {
-                    $adjustment['cdt'] = gmdate('Y-m-d H:i:s', $timestamp);
-                }
-                $result['order_adjustment_params'] = $adjustment;
-            }
-        }
-
-        return $result;
     }
 
     /**
@@ -732,6 +782,38 @@ final class EcommerceMapper
         }
 
         return null;
+    }
+
+    /**
+     * Format `cdt` only when safe for unauthenticated Matomo tracking requests
+     * (within `Constants::MAX_UNAUTHENTICATED_CDT_AGE_SECONDS` of current time)
+     * or when `allowHistoricalCdt` is explicitly enabled for authenticated dispatch.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function resolveSafeCdt(?int $timestamp, array $options): ?string
+    {
+        if ($timestamp === null || $timestamp <= 0) {
+            return null;
+        }
+
+        if (($options['allowHistoricalCdt'] ?? false) === true) {
+            return gmdate('Y-m-d H:i:s', $timestamp);
+        }
+
+        $currentTime = (isset($options['now']) && is_int($options['now']) && $options['now'] > 0)
+            ? $options['now']
+            : time();
+
+        if ($timestamp > $currentTime + 300) {
+            return null;
+        }
+
+        if (($currentTime - $timestamp) > Constants::MAX_UNAUTHENTICATED_CDT_AGE_SECONDS) {
+            return null;
+        }
+
+        return gmdate('Y-m-d H:i:s', $timestamp);
     }
 
     private static function resolveTrackingUrl(mixed $overrideUrl, mixed $paymentUrl): ?string

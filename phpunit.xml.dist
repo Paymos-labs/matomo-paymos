@@ -9,7 +9,7 @@
          beStrictAboutOutputDuringTests="true">
     <testsuites>
         <testsuite name="PaymosPayments Matomo 5 Test Suite">
-            <directory>tests</directory>
+            <directory suffix="Test.php">tests</directory>
         </testsuite>
     </testsuites>
     <source>

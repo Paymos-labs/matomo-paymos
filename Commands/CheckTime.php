@@ -52,18 +52,35 @@ class CheckTime extends ConsoleCommand
     protected function configure(): void
     {
         $this->setName('paymospayments:check-time');
-        $this->setDescription('Query https://api.paymos.io/v1/time and compare server clock skew against webhook tolerance.');
+        $this->setDescription('Query https://api.paymos.io/v1/time (and optionally verify HMAC credentials with --test-auth).');
+        $this->addOptionalValueOption(
+            'test-auth',
+            null,
+            'Set to 1 to also verify HMAC-SHA256 credentials against GET /v1/invoices?limit=1 (pk_*) or GET /v1/balances (rk_*).',
+            '0'
+        );
     }
 
     protected function doExecute(): int
     {
+        $input = $this->getInput();
         $output = $this->getOutput();
+        $testAuth = in_array(strtolower(trim((string) ($input->getOption('test-auth') ?? '0'))), ['1', 'true', 'yes'], true);
 
         try {
-            $client = $this->apiClient ?? new ApiClient();
-            $tolerance = $this->settings !== null
-                ? $this->settings->getWebhookToleranceSeconds()
-                : Constants::DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
+            $settings = $this->settings ?? new SystemSettings();
+            $client = $this->apiClient ?? $settings->createApiClient();
+            $tolerance = $settings->getWebhookToleranceSeconds();
+
+            if ($testAuth) {
+                $connReport = $client->testConnection();
+                $withinTolerance = (int) $connReport['clock_skew_seconds'] <= $tolerance;
+                $connReport['webhook_tolerance_seconds'] = $tolerance;
+                $connReport['within_tolerance'] = $withinTolerance;
+                $output->writeln(json_encode($connReport, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+                return $withinTolerance ? self::SUCCESS : self::FAILURE;
+            }
 
             $localTime = ($this->clock)();
             $response = $client->getTime();

@@ -1,0 +1,97 @@
+{% extends 'admin.twig' %}
+
+{% set title %}{{ 'PaymosPayments_AdminPageTitle'|translate }}{% endset %}
+
+{% block content %}
+<div class="card">
+    <div class="card-content">
+        <h2 class="card-title">{{ 'PaymosPayments_AdminPageTitle'|translate }} ({{ pluginVersion }})</h2>
+        <p>{{ 'PaymosPayments_PluginDescription'|translate }}</p>
+        <p>{{ 'PaymosPayments_ZeroPhoningHomeNotice'|translate }}</p>
+
+        <h3>{{ 'PaymosPayments_AdminStatusHeading'|translate }}</h3>
+        <table class="entityTable dataTable">
+            <tbody>
+                <tr>
+                    <th>{{ 'PaymosPayments_EnvironmentTitle'|translate }}</th>
+                    <td>{{ environment }}</td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_AdminApiOriginLabel'|translate }}</th>
+                    <td><code>{{ apiBaseUrl }}</code></td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_ApiKeyTitle'|translate }}</th>
+                    <td>
+                        {% if hasApiKey %}
+                            {{ 'PaymosPayments_StatusConfigured'|translate }} ({{ apiKeyRole }})
+                        {% else %}
+                            {{ 'PaymosPayments_StatusNotConfigured'|translate }}
+                        {% endif %}
+                    </td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_ApiSecretTitle'|translate }}</th>
+                    <td>
+                        {% if hasApiSecret %}
+                            {{ 'PaymosPayments_StatusConfigured'|translate }}
+                        {% else %}
+                            {{ 'PaymosPayments_StatusNotConfigured'|translate }}
+                        {% endif %}
+                    </td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_WebhookSecretTitle'|translate }}</th>
+                    <td>
+                        {% if hasPrimaryWebhookSecret %}
+                            {{ 'PaymosPayments_StatusConfigured'|translate }}
+                        {% else %}
+                            {{ 'PaymosPayments_StatusNotConfigured'|translate }}
+                        {% endif %}
+                    </td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_SecondaryWebhookSecretTitle'|translate }}</th>
+                    <td>
+                        {% if hasSecondaryWebhookSecret %}
+                            {{ 'PaymosPayments_StatusConfigured'|translate }}
+                        {% else %}
+                            {{ 'PaymosPayments_StatusNotConfigured'|translate }}
+                        {% endif %}
+                    </td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_WebhookToleranceTitle'|translate }}</th>
+                    <td>{{ webhookToleranceSeconds }}s</td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_TrackOverpaidAsPaidTitle'|translate }}</th>
+                    <td>
+                        {% if trackOverpaidAsPaid %}
+                            {{ 'PaymosPayments_StatusEnabled'|translate }}
+                        {% else %}
+                            {{ 'PaymosPayments_StatusDisabled'|translate }}
+                        {% endif %}
+                    </td>
+                </tr>
+                <tr>
+                    <th>{{ 'PaymosPayments_EnabledSiteIdsTitle'|translate }}</th>
+                    <td>{{ enabledSiteIdsDisplay }}</td>
+                </tr>
+            </tbody>
+        </table>
+
+        <h3>{{ 'PaymosPayments_AdminWebhookEndpointHeading'|translate }}</h3>
+        <p>{{ 'PaymosPayments_AdminWebhookEndpointHelp'|translate }}</p>
+        <pre><code>{{ webhookEndpointExample }}</code></pre>
+
+        <h3>{{ 'PaymosPayments_AdminDocsHeading'|translate }}</h3>
+        <ul>
+            <li><a href="https://paymos.io/docs/overview" target="_blank" rel="noopener noreferrer">{{ 'PaymosPayments_DocOverviewLink'|translate }}</a></li>
+            <li><a href="https://paymos.io/docs/webhooks/verify" target="_blank" rel="noopener noreferrer">{{ 'PaymosPayments_DocWebhookVerifyLink'|translate }}</a></li>
+            <li><a href="https://paymos.io/docs/supported-currencies" target="_blank" rel="noopener noreferrer">{{ 'PaymosPayments_DocCurrenciesLink'|translate }}</a></li>
+            <li><a href="https://paymos.io/docs/testing" target="_blank" rel="noopener noreferrer">{{ 'PaymosPayments_DocTestingLink'|translate }}</a></li>
+        </ul>
+    </div>
+</div>
+{% endblock %}

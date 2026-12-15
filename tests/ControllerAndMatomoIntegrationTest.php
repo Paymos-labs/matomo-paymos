@@ -1,7 +1,7 @@
 <?php
 
 /**
- * PaymosPayments for Matomo 5 — Controller, Settings, API, Commands & Diagnostic Tests
+ * PaymosPayments for Matomo 5 — Controller, WebhookProcessor, Settings, API, Commands & Diagnostic Tests
  *
  * @link    https://paymos.io/docs/overview
  * @license https://www.gnu.org/licenses/gpl-3.0.html GPL v3 or later
@@ -14,7 +14,9 @@ declare(strict_types=1);
 namespace Piwik\Plugins\PaymosPayments\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Piwik\Access;
 use Piwik\Piwik;
+use Piwik\Plugin\ControllerAdmin;
 use Piwik\Plugins\Diagnostics\Diagnostic\DiagnosticResult;
 use Piwik\Plugins\PaymosPayments\API;
 use Piwik\Plugins\PaymosPayments\Commands\CheckTime;
@@ -24,11 +26,18 @@ use Piwik\Plugins\PaymosPayments\Diagnostic\PaymosDiagnostic;
 use Piwik\Plugins\PaymosPayments\Lib\ApiClient;
 use Piwik\Plugins\PaymosPayments\Lib\Constants;
 use Piwik\Plugins\PaymosPayments\Lib\InMemoryDeduplicationStore;
+use Piwik\Plugins\PaymosPayments\Lib\WebhookProcessor;
 use Piwik\Plugins\PaymosPayments\Lib\WebhookVerifier;
 use Piwik\Plugins\PaymosPayments\MeasurableSettings;
 use Piwik\Plugins\PaymosPayments\PaymosPayments;
 use Piwik\Plugins\PaymosPayments\SystemSettings;
 use Piwik\Settings\FieldConfig;
+use Piwik\SettingsServer;
+use Piwik\Site;
+use Piwik\Tracker;
+use Piwik\Tracker\Handler as TrackerHandler;
+use ReflectionClass;
+use ReflectionMethod;
 use RuntimeException;
 
 final class ControllerAndMatomoIntegrationTest extends TestCase
@@ -36,21 +45,53 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
     protected function setUp(): void
     {
         Piwik::resetTestState();
+        Access::resetTestState();
+        Site::resetTestState();
+        Tracker::resetTestState();
+        SettingsServer::resetTestState();
     }
 
-    public function testControllerWebhookVerificationDeduplicationAndRfc9457Errors(): void
+    public function testControllerExtendsControllerAdminAndExposesOnlyIndexAndWebhookPublicActions(): void
+    {
+        $ref = new ReflectionClass(Controller::class);
+        self::assertTrue(
+            $ref->isSubclassOf(ControllerAdmin::class),
+            'Controller must extend Piwik\\Plugin\\ControllerAdmin for admin.twig layout variables.'
+        );
+
+        $declaredPublicActions = [];
+        foreach ($ref->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+            if ($method->getDeclaringClass()->getName() !== Controller::class) {
+                continue;
+            }
+            if ($method->isConstructor() || $method->isDestructor()) {
+                continue;
+            }
+            $declaredPublicActions[] = $method->getName();
+        }
+        sort($declaredPublicActions);
+        self::assertSame(
+            ['index', 'webhook'],
+            $declaredPublicActions,
+            'Controller must expose ONLY index() and webhook() as public routable actions.'
+        );
+    }
+
+    public function testWebhookProcessorVerificationClaimBeforeDispatchRollbackAndFailClosedProjectIsolation(): void
     {
         $secret = 'whsec_controller_secret_abc';
         $verifier = new WebhookVerifier($secret, 300, Constants::MAX_WEBHOOK_BODY_BYTES, static fn(): int => 1700000000);
         $store = new InMemoryDeduplicationStore(100);
         $dispatched = [];
+        $claimedDuringDispatch = false;
 
-        $controller = new Controller(
+        $processor = new WebhookProcessor(
             null,
             $verifier,
             null,
             $store,
-            static function (array $params, array $mapped) use (&$dispatched): void {
+            static function (array $params, array $mapped) use (&$dispatched, &$claimedDuringDispatch, $store): void {
+                $claimedDuringDispatch = $store->has($mapped['deduplication_key'], 1700000000);
                 $dispatched[] = ['params' => $params, 'mapped' => $mapped];
             },
             static fn(int $siteId): array => [
@@ -61,16 +102,16 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         );
 
         // 1. Non-POST rejected with 405 RFC 9457
-        $getResp = $controller->handleWebhookRequest('GET', [], '', 1, 1700000000);
+        $getResp = $processor->handleWebhookRequest('GET', [], '', 1, 1700000000);
         self::assertSame(405, $getResp['status']);
         self::assertSame('application/problem+json; charset=utf-8', $getResp['headers']['Content-Type']);
         self::assertSame('POST', $getResp['headers']['Allow']);
         self::assertSame('nosniff', $getResp['headers']['X-Content-Type-Options']);
         self::assertSame('no-store', $getResp['headers']['Cache-Control']);
 
-        // 2. Invalid signature rejected with 401 RFC 9457 without leaking secret
+        // 2. Invalid signature rejected with 401 RFC 9457 BEFORE any Super User site lookup
         $body = '{"event_id":"evt_ctrl_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_ctrl_1","project_id":"prj_site_1","status":"paid","is_test":false,"order":{"external_id":"ord-ctrl-1","amount":"75.00","currency":"USD"},"payment":{"currency":"USDT","network":"TRC20","paid":"75.00"}}}';
-        $badResp = $controller->handleWebhookRequest(
+        $badResp = $processor->handleWebhookRequest(
             'POST',
             ['X-Webhook-Signature' => 't=1700000000,v1=' . str_repeat('0', 64)],
             $body,
@@ -83,10 +124,25 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $badJson = json_decode($badResp['body'], true, 16, JSON_THROW_ON_ERROR);
         self::assertArrayNotHasKey('error', $badJson);
         self::assertSame('invalid_webhook_signature', $badJson['code']);
+        self::assertSame(0, Access::$doAsSuperUserCalls);
 
-        // 3. Valid signed webhook tracked once
+        // 3. Fail-closed project_id isolation: event omitting data.project_id MUST be rejected with 403
+        $missingProjectBody = '{"event_id":"evt_no_prj","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_no_prj","status":"paid","is_test":false,"order":{"external_id":"ord-no-prj","amount":"75.00","currency":"USD"}}}';
+        $missingProjectSig = WebhookVerifier::sign($missingProjectBody, $secret, 1700000000);
+        $missingPrjResp = $processor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $missingProjectSig],
+            $missingProjectBody,
+            1,
+            1700000000
+        );
+        self::assertSame(403, $missingPrjResp['status']);
+        $missingPrjJson = json_decode($missingPrjResp['body'], true, 16, JSON_THROW_ON_ERROR);
+        self::assertSame('project_mismatch', $missingPrjJson['code']);
+
+        // 4. Valid signed webhook claims dedup BEFORE dispatch and tracks once
         $validSig = WebhookVerifier::sign($body, $secret, 1700000000);
-        $okResp = $controller->handleWebhookRequest(
+        $okResp = $processor->handleWebhookRequest(
             'POST',
             ['X-Webhook-Signature' => $validSig],
             $body,
@@ -94,14 +150,16 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
             1700000000
         );
         self::assertSame(200, $okResp['status']);
+        self::assertTrue($claimedDuringDispatch, 'Dedup key must be claimed BEFORE dispatch to close concurrent TOCTOU races.');
         $okJson = json_decode($okResp['body'], true, 16, JSON_THROW_ON_ERROR);
         self::assertSame('accepted', $okJson['status']);
         self::assertTrue($okJson['tracked']);
         self::assertCount(1, $dispatched);
         self::assertSame('ord-ctrl-1', $dispatched[0]['params']['ec_id']);
+        self::assertSame(1, $dispatched[0]['params']['bots']);
 
-        // 4. Replay of same event_id deduplicated idempotently
-        $dupResp = $controller->handleWebhookRequest(
+        // 5. Replay of same event_id deduplicated idempotently
+        $dupResp = $processor->handleWebhookRequest(
             'POST',
             ['X-Webhook-Signature' => $validSig],
             $body,
@@ -114,18 +172,25 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertFalse($dupJson['tracked']);
         self::assertCount(1, $dispatched, 'Duplicate webhook must not dispatch a second Matomo Ecommerce order.');
 
-        // 5. Internal unexpected exception never leaks raw exception message or secrets
-        $throwingController = new Controller(
+        // 6. Claim-before-dispatch rollback: transient tracker failure calls release(), so retry succeeds
+        $retryStore = new InMemoryDeduplicationStore(10);
+        $attempt = 0;
+        $retryDispatched = [];
+        $retryProcessor = new WebhookProcessor(
             null,
             $verifier,
             null,
-            new InMemoryDeduplicationStore(10),
-            static function (): void {
-                throw new RuntimeException('INTERNAL_DB_PASSWORD_sk_live_leak123');
+            $retryStore,
+            static function (array $params) use (&$attempt, &$retryDispatched): void {
+                $attempt++;
+                if ($attempt === 1) {
+                    throw new RuntimeException('INTERNAL_DB_PASSWORD_sk_live_leak123');
+                }
+                $retryDispatched[] = $params;
             },
             static fn(): array => ['projectId' => '', 'enableEcommerceAttribution' => true, 'trackRefunds' => true]
         );
-        $errResp = $throwingController->handleWebhookRequest(
+        $errResp = $retryProcessor->handleWebhookRequest(
             'POST',
             ['X-Webhook-Signature' => $validSig],
             $body,
@@ -136,37 +201,204 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertSame('application/problem+json; charset=utf-8', $errResp['headers']['Content-Type']);
         self::assertStringNotContainsString('INTERNAL_DB_PASSWORD', $errResp['body']);
         self::assertStringNotContainsString('sk_live_leak123', $errResp['body']);
+        self::assertSame(0, $retryStore->count(), 'Failed dispatch must release the claimed event_id.');
 
-        // 6. Live SystemSettings ignores sandbox test events cleanly
+        $retryOk = $retryProcessor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            1,
+            1700000001
+        );
+        self::assertSame(200, $retryOk['status']);
+        $retryJson = json_decode($retryOk['body'], true, 16, JSON_THROW_ON_ERROR);
+        self::assertSame('accepted', $retryJson['status']);
+        self::assertCount(1, $retryDispatched);
+    }
+
+    public function testWebhookProcessorSuperUserSiteCheckNotFoundEnabledSiteIdsAndSilentTrackerDispatch(): void
+    {
+        $secret = 'whsec_matomo_site_secret';
+        $body = '{"event_id":"evt_site_check_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_site_1","status":"paid","is_test":false,"order":{"external_id":"ord-site-1","amount":"40.00","currency":"USD"}}}';
+        $validSig = WebhookVerifier::sign($body, $secret, 1700000000);
+
         $liveSettings = new SystemSettings();
         $liveSettings->environment->setValue('live');
         $liveSettings->webhookSecret->setValue($secret);
-        $liveDispatched = [];
-        $liveController = new Controller(
-            $liveSettings,
-            null,
-            null,
-            new InMemoryDeduplicationStore(10),
-            static function (array $params) use (&$liveDispatched): void {
-                $liveDispatched[] = $params;
-            }
-        );
-        $sandboxBody = '{"event_id":"evt_sb_live_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_sb_1","status":"paid","is_test":true,"order":{"external_id":"ord-sb-1","amount":"10.00","currency":"USD"}}}';
-        $sandboxSig = WebhookVerifier::sign($sandboxBody, $secret, 1700000000);
-        $liveResp = $liveController->handleWebhookRequest(
+        $liveSettings->enabledSiteIds->setValue('1, 999');
+
+        $store = new InMemoryDeduplicationStore(10);
+        // No custom trackerDispatcher or siteOptionsResolver -> exercises real Access::doAsSuperUser, Site::getSite, and silent Tracker::track
+        $processor = new WebhookProcessor($liveSettings, null, null, $store);
+
+        // 1. Invalid signature on disallowed site STILL returns 401 (no site-ID enumeration oracle)
+        $unauthSiteResp = $processor->handleWebhookRequest(
             'POST',
-            ['X-Webhook-Signature' => $sandboxSig],
-            $sandboxBody,
+            ['X-Webhook-Signature' => 't=1700000000,v1=' . str_repeat('0', 64)],
+            $body,
+            2,
+            1700000000
+        );
+        self::assertSame(401, $unauthSiteResp['status']);
+        self::assertSame(0, Access::$doAsSuperUserCalls);
+
+        // 2. Valid signature on disallowed site returns 403 site_not_enabled
+        $disallowedSiteResp = $processor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            2,
+            1700000000
+        );
+        self::assertSame(403, $disallowedSiteResp['status']);
+        self::assertSame('site_not_enabled', json_decode($disallowedSiteResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+
+        // 3. Nonexistent site (idSite=999 allowed by list but missing in Matomo Site table) returns 404 BEFORE claiming dedup
+        $notFoundResp = $processor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            999,
+            1700000000
+        );
+        self::assertSame(404, $notFoundResp['status']);
+        self::assertSame('site_not_found', json_decode($notFoundResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertGreaterThan(0, Access::$doAsSuperUserCalls);
+        self::assertSame(0, $store->count(), '404 site_not_found must not claim dedup key.');
+
+        // 4. Silent Matomo Tracker dispatch uses Tracker::track() (NEVER main()), suppresses
+        //    onAllRequestsTracked scheduled tasks, swallows tracker stdout, suppresses PIWIK_TRACKER_DEBUG,
+        //    and restores debug state + SettingsServer::setIsNotTrackerApiRequest().
+        $GLOBALS['PIWIK_TRACKER_DEBUG'] = true;
+        Tracker::$emitStdout = true;
+        $obBefore = ob_get_level();
+        ob_start();
+        try {
+            $okResp = $processor->handleWebhookRequest(
+                'POST',
+                ['X-Webhook-Signature' => $validSig],
+                $body,
+                1,
+                1700000000
+            );
+            $leakedStdout = (string) ob_get_clean();
+        } finally {
+            while (ob_get_level() > $obBefore) {
+                ob_end_clean();
+            }
+        }
+        self::assertSame(200, $okResp['status']);
+        self::assertSame('', $leakedStdout, 'Silent tracker dispatch must swallow any stdout emitted during tracking.');
+        self::assertTrue(Tracker::$environmentLoaded);
+        self::assertTrue(Tracker::$trackWasCalled);
+        self::assertFalse(Tracker::$mainWasCalled, 'Webhook dispatch must NEVER call Tracker::main() which emits GIF/CORS output.');
+        self::assertFalse(TrackerHandler::$baseOnAllRequestsTrackedCalled, 'Silent handler must override onAllRequestsTracked to prevent synchronous scheduled tasks.');
+        self::assertFalse(Tracker::$debugValueDuringTrack, 'PIWIK_TRACKER_DEBUG must be forced false during webhook tracker dispatch.');
+        self::assertTrue($GLOBALS['PIWIK_TRACKER_DEBUG'], 'Prior PIWIK_TRACKER_DEBUG global must be restored after dispatch.');
+        self::assertSame(1, SettingsServer::$setIsNotTrackerApiRequestCalls);
+        self::assertCount(1, Tracker::$trackedRequests);
+        self::assertSame(1, Tracker::$trackedRequests[0]['bots']);
+        self::assertSame('ord-site-1', Tracker::$trackedRequests[0]['ec_id']);
+        unset($GLOBALS['PIWIK_TRACKER_DEBUG']);
+
+        // 5. Silent Matomo Tracker exception releases dedup key, swallows stdout, and STILL restores
+        //    PIWIK_TRACKER_DEBUG (unset when absent) + calls SettingsServer::setIsNotTrackerApiRequest().
+        $failStore = new InMemoryDeduplicationStore(10);
+        $failProcessor = new WebhookProcessor($liveSettings, null, null, $failStore);
+        Tracker::$simulateException = true;
+        Tracker::$emitStdout = true;
+        $trackerErrResp = $failProcessor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
             1,
             1700000000
         );
-        self::assertSame(200, $liveResp['status']);
-        $liveJson = json_decode($liveResp['body'], true, 16, JSON_THROW_ON_ERROR);
-        self::assertFalse($liveJson['tracked']);
-        self::assertCount(0, $liveDispatched);
+        self::assertSame(500, $trackerErrResp['status']);
+        self::assertSame(0, $failStore->count(), 'Tracker exception must release dedup key.');
+        self::assertFalse(array_key_exists('PIWIK_TRACKER_DEBUG', $GLOBALS), 'PIWIK_TRACKER_DEBUG must be unset when it was absent before dispatch.');
+        self::assertSame(2, SettingsServer::$setIsNotTrackerApiRequestCalls, 'SettingsServer::setIsNotTrackerApiRequest() must execute in finally even when track() throws.');
+
+        // 6. Tracker recording 0 requests fails closed with 500 and releases dedup key
+        Tracker::resetTestState();
+        Tracker::$simulateZeroLogged = true;
+        $zeroLoggedResp = $failProcessor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            1,
+            1700000000
+        );
+        self::assertSame(500, $zeroLoggedResp['status']);
+        self::assertSame('tracker_dispatch_failed', json_decode($zeroLoggedResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertSame(0, $failStore->count(), 'Unlogged tracker dispatch must release dedup key.');
+
+        // 7. Even when verifier is injected with systemSettings=null, enabledSiteIds in siteOptions is enforced
+        $verifierOnly = new WebhookVerifier($secret, 300, Constants::MAX_WEBHOOK_BODY_BYTES, static fn(): int => 1700000000);
+        $injectedVerifierProc = new WebhookProcessor(
+            null,
+            $verifierOnly,
+            null,
+            new InMemoryDeduplicationStore(10),
+            null,
+            static fn(int $siteId): array => [
+                'enabledSiteIds' => [1],
+                'projectId' => '',
+                'enableEcommerceAttribution' => true,
+                'trackRefunds' => true,
+            ]
+        );
+        $blockedResp = $injectedVerifierProc->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            2,
+            1700000000
+        );
+        self::assertSame(403, $blockedResp['status']);
+        self::assertSame('site_not_enabled', json_decode($blockedResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
     }
 
-    public function testSystemSettingsAndMeasurableSettingsMaskSecretsAndValidate(): void
+    public function testControllerAdminIndexInitializesAdminViewVariablesAndNeverExposesSecrets(): void
+    {
+        $settings = new SystemSettings();
+        $settings->environment->setValue('live');
+        $settings->apiKey->setValue('pk_live_admin_key_123');
+        $settings->apiSecret->setValue('sk_live_admin_secret_456');
+        $settings->webhookSecret->setValue('whsec_admin_primary_789');
+        $settings->secondaryWebhookSecret->setValue('whsec_admin_prev_000');
+        $settings->enabledSiteIds->setValue('1, 4');
+
+        $controller = new Controller($settings);
+        self::assertTrue($controller->parentConstructed);
+
+        // Super User access denied MUST throw BEFORE rendering
+        Piwik::$denyAccess = true;
+        try {
+            $controller->index();
+            self::fail('Expected RuntimeException when Super User access is denied.');
+        } catch (RuntimeException $e) {
+            self::assertSame('Access denied', $e->getMessage());
+        }
+        self::assertSame('checkUserHasSuperUserAccess', Piwik::$accessChecks[0]['method']);
+
+        // Authorized Super User gets rendered admin.twig view with setBasicVariablesView called and zero raw secrets
+        Piwik::resetTestState();
+        $rendered = $controller->index();
+        self::assertTrue($controller->adminVariablesInitialized);
+        self::assertStringContainsString('@PaymosPayments/index', $rendered);
+        self::assertStringContainsString('adminMenu', $rendered);
+        self::assertStringContainsString('topMenu', $rendered);
+        self::assertStringContainsString('5.0.0', $rendered);
+        self::assertStringContainsString('https://api.paymos.io', $rendered);
+        self::assertStringContainsString('payment / live', $rendered);
+        self::assertStringNotContainsString('pk_live_admin_key_123', $rendered);
+        self::assertStringNotContainsString('sk_live_admin_secret_456', $rendered);
+        self::assertStringNotContainsString('whsec_admin_primary_789', $rendered);
+        self::assertStringNotContainsString('whsec_admin_prev_000', $rendered);
+    }
+
+    public function testSystemSettingsAndMeasurableSettingsMaskSecretsAndValidateStrictly(): void
     {
         $sys = new SystemSettings();
         self::assertSame(FieldConfig::UI_CONTROL_PASSWORD, $sys->apiSecret->field->uiControl);
@@ -174,6 +406,8 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertSame(FieldConfig::UI_CONTROL_PASSWORD, $sys->secondaryWebhookSecret->field->uiControl);
         self::assertSame(300, $sys->getWebhookToleranceSeconds());
         self::assertSame('sandbox', $sys->getEnvironment());
+        self::assertTrue($sys->isTrackOverpaidAsPaidEnabled());
+        self::assertTrue($sys->isSiteEnabled(1));
 
         $sys->environment->setValue('live');
         $sys->apiKey->setValue('pk_live_sample_key');
@@ -181,34 +415,54 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $sys->webhookSecret->setValue('whsec_primary_1');
         $sys->secondaryWebhookSecret->setValue('whsec_secondary_2');
         $sys->webhookToleranceSeconds->setValue(180);
+        $sys->enabledSiteIds->setValue('1, 5, 1');
+        $sys->trackOverpaidAsPaid->setValue(false);
 
         self::assertSame(['whsec_primary_1', 'whsec_secondary_2'], $sys->getWebhookSecrets());
+        self::assertSame([1, 5], $sys->getEnabledSiteIds());
+        self::assertTrue($sys->isSiteEnabled(5));
+        self::assertFalse($sys->isSiteEnabled(2));
+        self::assertFalse($sys->isTrackOverpaidAsPaidEnabled());
         self::assertSame('https://api.paymos.io', $sys->createApiClient()->getBaseUrl());
         self::assertSame(180, $sys->createWebhookVerifier()->getToleranceSeconds());
 
-        $crLfRejected = false;
-        try {
-            $sys->apiKey->setValue("pk_live_key\r\n");
-        } catch (\Exception) {
-            $crLfRejected = true;
+        foreach (["pk_live_key\r\n", 'wgt_widget_not_allowed', 'bogus_prefix_123'] as $badKey) {
+            $rejected = false;
+            try {
+                $sys->apiKey->setValue($badKey);
+            } catch (\Exception) {
+                $rejected = true;
+            }
+            self::assertTrue($rejected, "SystemSettings must reject invalid apiKey: {$badKey}");
         }
-        self::assertTrue($crLfRejected, 'SystemSettings must reject CR/LF injection in apiKey.');
 
-        $badToleranceRejected = false;
-        try {
-            $sys->webhookToleranceSeconds->setValue(999999);
-        } catch (\Exception) {
-            $badToleranceRejected = true;
+        foreach ([0, -5, 3601, 999999] as $badTol) {
+            $rejected = false;
+            try {
+                $sys->webhookToleranceSeconds->setValue($badTol);
+            } catch (\Exception) {
+                $rejected = true;
+            }
+            self::assertTrue($rejected, "SystemSettings must reject out-of-range tolerance: {$badTol}");
         }
-        self::assertTrue($badToleranceRejected, 'SystemSettings must reject tolerance > 86400.');
+
+        foreach (['abc', '0', '-1', '1, ,2', "1\n2"] as $badSiteList) {
+            $rejected = false;
+            try {
+                $sys->enabledSiteIds->setValue($badSiteList);
+            } catch (\Exception) {
+                $rejected = true;
+            }
+            self::assertTrue($rejected, "SystemSettings must reject invalid enabledSiteIds: {$badSiteList}");
+        }
 
         // Bounded stream helper enforces exact byte cap
         $tmpFile = tempnam(sys_get_temp_dir(), 'paymos_stream_');
         self::assertIsString($tmpFile);
         try {
             file_put_contents($tmpFile, str_repeat('A', 200));
-            self::assertSame(200, strlen((string) Controller::readBoundedStream($tmpFile, 200)));
-            self::assertNull(Controller::readBoundedStream($tmpFile, 199));
+            self::assertSame(200, strlen((string) WebhookProcessor::readBoundedStream($tmpFile, 200)));
+            self::assertNull(WebhookProcessor::readBoundedStream($tmpFile, 199));
         } finally {
             @unlink($tmpFile);
         }
@@ -222,7 +476,7 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertFalse($measurable->isTrackRefundsEnabled());
     }
 
-    public function testReportingApiAndPluginDescriptorAndDiConfig(): void
+    public function testReportingApiEnforcesSuperUserFirstOnAllFivePublicMethods(): void
     {
         $plugin = new PaymosPayments();
         self::assertFalse($plugin->isTrackerPlugin());
@@ -238,14 +492,23 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
 
         $secret = 'whsec_api_secret';
         $verifier = new WebhookVerifier($secret, 300, Constants::MAX_WEBHOOK_BODY_BYTES, static fn(): int => 1700000000);
+        $networkCalls = 0;
         $client = new ApiClient(
             'pk_test_k',
             'sk_test_s',
             'prj_1',
             15,
-            static fn(string $m, string $url): array => str_ends_with($url, '/v1/time')
-                ? ['status' => 200, 'body' => '{"unix_time":1700000000}']
-                : ['status' => 200, 'body' => '{"invoice_id":"inv_api_1","status":"paid"}'],
+            static function (string $m, string $url) use (&$networkCalls): array {
+                $networkCalls++;
+                if (str_ends_with($url, '/v1/time')) {
+                    return ['status' => 200, 'body' => '{"unix_time":1700000000}'];
+                }
+                if (str_contains($url, '/v1/invoices?')) {
+                    return ['status' => 200, 'body' => '{"items":[],"next_cursor":null}'];
+                }
+
+                return ['status' => 200, 'body' => '{"invoice_id":"inv_api_1","status":"paid"}'];
+            },
             static fn(): int => 1700000000
         );
 
@@ -253,9 +516,55 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $body = '{"event_id":"evt_api_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_api_1","status":"paid","order":{"external_id":"ord-api-1","amount":"15.00","currency":"USD"}}}';
         $sig = WebhookVerifier::sign($body, $secret, 1700000000);
 
+        // ALL FIVE public API methods MUST enforce checkUserHasSuperUserAccess() FIRST, even on invalid idSite=0
+        Piwik::$denyAccess = true;
+        $invocations = [
+            'testConnection' => static fn() => $api->testConnection(),
+            'verifyWebhookSample' => static fn() => $api->verifyWebhookSample($body, $sig, 1700000000, 0),
+            'verifyWebhookPayload' => static fn() => $api->verifyWebhookPayload($body, $sig, 0),
+            'getInvoiceStatus' => static fn() => $api->getInvoiceStatus('inv_api_1', 0),
+            'getServerTime' => static fn() => $api->getServerTime(),
+        ];
+        foreach ($invocations as $methodName => $call) {
+            Piwik::$accessChecks = [];
+            $denied = false;
+            try {
+                $call();
+            } catch (RuntimeException) {
+                $denied = true;
+            }
+            self::assertTrue($denied, "API::{$methodName}() must throw when Super User access is denied.");
+            self::assertSame(
+                'checkUserHasSuperUserAccess',
+                Piwik::$accessChecks[0]['method'] ?? null,
+                "API::{$methodName}() must enforce checkUserHasSuperUserAccess() as its very first check."
+            );
+        }
+        self::assertSame(0, $networkCalls, 'Denied API methods must make zero outbound requests.');
+
+        // Authorized Super User verifyWebhookSample runs strictly offline (0 network calls)
+        Piwik::resetTestState();
+        $sample = $api->verifyWebhookSample($body, $sig, 1700000000, 1);
+        self::assertTrue($sample['verified']);
+        self::assertTrue($sample['is_trackable']);
+        self::assertSame('ord-api-1', $sample['mapped_tracking']['tracking_params']['ec_id']);
+        self::assertSame(0, $networkCalls, 'verifyWebhookSample() must remain 100% offline.');
+        self::assertSame('checkUserHasSuperUserAccess', Piwik::$accessChecks[0]['method']);
+
+        // Authorized Super User testConnection() verifies /v1/time + authenticated HMAC probe without returning secrets
+        Piwik::resetTestState();
+        $conn = $api->testConnection();
+        self::assertTrue($conn['ok']);
+        self::assertSame('GET /v1/invoices?limit=1', $conn['authenticated_probe']);
+        self::assertSame(2, $networkCalls);
+        self::assertSame('checkUserHasSuperUserAccess', Piwik::$accessChecks[0]['method']);
+        $connJson = json_encode($conn, JSON_THROW_ON_ERROR);
+        self::assertStringNotContainsString('pk_test_k', $connJson);
+        self::assertStringNotContainsString('sk_test_s', $connJson);
+
+        // Authorized Super User remaining API methods work cleanly
         $res = $api->verifyWebhookPayload($body, $sig, 1);
         self::assertTrue($res['verified']);
-        self::assertTrue($res['is_trackable']);
         self::assertSame('inv_api_1', $api->getInvoiceStatus('inv_api_1', 1)['invoice_id']);
         self::assertSame(1700000000, $api->getServerTime()['unix_time']);
 
@@ -266,8 +575,11 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertArrayNotHasKey('error', $fail);
     }
 
-    public function testDiagnosticChecksExtensionsAndNeverLeaksSecrets(): void
+    public function testDiagnosticChecksExtensionsOfflineFallsBackToPiwikTranslateAndNeverLeaksSecrets(): void
     {
+        Piwik::$translations['PaymosPayments_DiagnosticExtensionsLabel'] = 'Translated Extensions Check';
+        Piwik::$translations['PaymosPayments_DiagnosticConfigLabel'] = 'Translated Hygiene Check';
+
         $sys = new SystemSettings();
         $sys->environment->setValue('live');
         $sys->apiKey->setValue('pk_live_super_key_123');
@@ -277,6 +589,8 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $diag = new PaymosDiagnostic(null, $sys, static fn(string $ext): bool => true);
         $results = $diag->execute();
         self::assertCount(2, $results);
+        self::assertSame('Translated Extensions Check', $results[0]->label);
+        self::assertSame('Translated Hygiene Check', $results[1]->label);
         self::assertSame(DiagnosticResult::STATUS_OK, $results[0]->status);
         self::assertSame(DiagnosticResult::STATUS_OK, $results[1]->status);
 
@@ -297,7 +611,7 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertStringNotContainsString('pk_test_wrong_env_key', $mismatchResults[1]->comment);
     }
 
-    public function testConsoleCommandsVerifyWebhookAndCheckTime(): void
+    public function testConsoleCommandsVerifyWebhookAndCheckTimeWithSettingsAndAuthProbe(): void
     {
         $secret = 'whsec_cli_secret';
         $body = '{"event_id":"evt_cli_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_cli_1","status":"paid","order":{"external_id":"ord-cli-1","amount":"20.00","currency":"USD"}}}';
@@ -316,18 +630,33 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertStringContainsString('"verified": true', $ok['output']);
         self::assertStringNotContainsString($secret, $ok['output']);
 
+        $cliSettings = new SystemSettings();
+        $cliSettings->webhookToleranceSeconds->setValue(120);
+
         $client = new ApiClient(
-            '',
-            '',
+            'rk_test_cli_key',
+            'sk_test_cli_secret',
             '',
             15,
-            static fn(): array => ['status' => 200, 'body' => '{"unix_time":1700000010}']
+            static fn(string $m, string $url): array => str_ends_with($url, '/v1/time')
+                ? ['status' => 200, 'body' => '{"unix_time":1700000010}']
+                : ['status' => 200, 'body' => '[{"currency":"USDT","available":"50.00"}]'],
+            static fn(): int => 1700000000
         );
-        $timeCmd = new CheckTime($client, null, static fn(): int => 1700000000);
+        $timeCmd = new CheckTime($client, $cliSettings, static fn(): int => 1700000000);
         self::assertSame('paymospayments:check-time', $timeCmd->getName());
+
         $timeOut = $timeCmd->runWithTestOptions();
         self::assertSame(0, $timeOut['exitCode']);
         self::assertStringContainsString('"within_tolerance": true', $timeOut['output']);
+        self::assertStringContainsString('"webhook_tolerance_seconds": 120', $timeOut['output']);
         self::assertStringContainsString('https://api.paymos.io/v1/time', $timeOut['output']);
+
+        $authOut = $timeCmd->runWithTestOptions(['test-auth' => '1']);
+        self::assertSame(0, $authOut['exitCode']);
+        self::assertStringContainsString('"authenticated_probe": "GET /v1/balances"', $authOut['output']);
+        self::assertStringContainsString('"balance_asset_count": 1', $authOut['output']);
+        self::assertStringNotContainsString('rk_test_cli_key', $authOut['output']);
+        self::assertStringNotContainsString('sk_test_cli_secret', $authOut['output']);
     }
 }

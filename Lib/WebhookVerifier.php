@@ -44,15 +44,22 @@ final class WebhookVerifier
         int $maxBodyBytes = Constants::MAX_WEBHOOK_BODY_BYTES,
         ?callable $clock = null
     ) {
-        if ($toleranceSeconds < 0 || $toleranceSeconds > Constants::MAX_WEBHOOK_TOLERANCE_SECONDS) {
+        if (
+            $toleranceSeconds < Constants::MIN_WEBHOOK_TOLERANCE_SECONDS
+            || $toleranceSeconds > Constants::MAX_WEBHOOK_TOLERANCE_SECONDS
+        ) {
             throw PaymosException::fromCode(
                 400,
                 'invalid_webhook_tolerance',
                 'Invalid Webhook Tolerance',
-                'Webhook tolerance must be between 0 and ' . Constants::MAX_WEBHOOK_TOLERANCE_SECONDS . ' seconds.'
+                'Webhook tolerance must be between '
+                    . Constants::MIN_WEBHOOK_TOLERANCE_SECONDS
+                    . ' and '
+                    . Constants::MAX_WEBHOOK_TOLERANCE_SECONDS
+                    . ' seconds.'
             );
         }
-        if ($maxBodyBytes < 64 || $maxBodyBytes > Constants::MAX_API_RESPONSE_BYTES) {
+        if ($maxBodyBytes < 64 || $maxBodyBytes > Constants::MAX_WEBHOOK_BODY_BYTES) {
             throw PaymosException::fromCode(
                 400,
                 'invalid_max_body_bytes',
@@ -204,15 +211,6 @@ final class WebhookVerifier
      */
     public function verifyStrict(string $rawBody, string $signatureHeader, ?int $now = null): array
     {
-        if ($this->secrets === []) {
-            throw PaymosException::fromCode(
-                503,
-                'webhook_secret_not_configured',
-                'Service Unavailable',
-                'Paymos webhook signing secret is not configured.'
-            );
-        }
-
         if (strlen($rawBody) > $this->maxBodyBytes) {
             throw PaymosException::fromCode(
                 413,
@@ -227,13 +225,22 @@ final class WebhookVerifier
         $signatures = $parsed['signatures'];
 
         $currentTime = $now ?? ($this->clock)();
-        if (abs($currentTime - $timestamp) > $this->toleranceSeconds) {
-            throw PaymosException::fromCode(
-                401,
-                'webhook_timestamp_expired',
-                'Unauthorized',
-                'Webhook signature timestamp is outside the permitted replay tolerance window.'
-            );
+        $withinWindow = abs($currentTime - $timestamp) <= $this->toleranceSeconds;
+
+        if ($this->secrets === []) {
+            // Execute a dummy constant-time comparison and return the exact same 401 invalid_webhook_signature
+            // response so unconfigured installations never expose a secret-presence or tolerance oracle.
+            $dummy = hash_hmac('sha256', $timestamp . '.' . $rawBody, 'unconfigured');
+            hash_equals($dummy, $signatures[0]);
+            throw new PaymosException(ProblemDetails::invalidSignature());
+        }
+
+        if (!$withinWindow) {
+            // Return identical 401 invalid_webhook_signature so attackers cannot probe webhookToleranceSeconds
+            // or distinguish expired timestamps from signature verification failures.
+            $dummy = hash_hmac('sha256', $timestamp . '.' . $rawBody, $this->secrets[0]);
+            hash_equals($dummy, $signatures[0]);
+            throw new PaymosException(ProblemDetails::invalidSignature());
         }
 
         $signedPayload = $timestamp . '.' . $rawBody;
@@ -251,12 +258,7 @@ final class WebhookVerifier
         }
 
         if ($matchedCount === 0) {
-            throw PaymosException::fromCode(
-                401,
-                'invalid_webhook_signature',
-                'Unauthorized',
-                'Webhook signature verification failed.'
-            );
+            throw new PaymosException(ProblemDetails::invalidSignature());
         }
 
         return [
@@ -439,16 +441,14 @@ final class WebhookVerifier
                 );
             }
 
-            [$rawKey, $rawValue] = explode('=', $part, 2);
-            $key = trim($rawKey);
-            $value = trim($rawValue);
+            [$key, $value] = explode('=', $part, 2);
 
-            if ($key === '' || $value === '') {
+            if ($key === '' || $value === '' || preg_match('/\s/', $key) === 1 || preg_match('/\s/', $value) === 1) {
                 throw PaymosException::fromCode(
                     401,
                     'invalid_signature_header',
                     'Unauthorized',
-                    'Empty key or value in X-Webhook-Signature header.'
+                    'Empty or malformed key/value in X-Webhook-Signature header.'
                 );
             }
 
@@ -461,7 +461,7 @@ final class WebhookVerifier
                         'Duplicate timestamp parameter in X-Webhook-Signature header.'
                     );
                 }
-                if (!ctype_digit($value)) {
+                if (preg_match('/^(?:0|[1-9][0-9]*)$/', $value) !== 1) {
                     throw PaymosException::fromCode(
                         401,
                         'invalid_signature_timestamp',
@@ -497,9 +497,14 @@ final class WebhookVerifier
                     );
                 }
                 $signatures[] = $value;
+            } elseif (preg_match('/^[a-z][a-z0-9_]{0,15}$/', $key) !== 1) {
+                throw PaymosException::fromCode(
+                    401,
+                    'invalid_signature_header',
+                    'Unauthorized',
+                    'Malformed parameter key in X-Webhook-Signature header.'
+                );
             }
-            // Ignore unknown future signature scheme keys (e.g. v2) for forward compatibility
-            // as long as key=value syntax is well-formed.
         }
 
         if ($timestamp === null || $signatures === []) {

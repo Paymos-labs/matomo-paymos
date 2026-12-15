@@ -23,10 +23,10 @@ use Piwik\Settings\Plugin\SystemSettings as BaseSystemSettings;
 use Piwik\Settings\Setting;
 
 /**
- * Matomo 5 SystemSettings for PaymosPayments.
+ * Matomo 5 SystemSettings for PaymosPayments (Super User configurable).
  *
  * All outbound requests remain locked to https://api.paymos.io for both
- * Sandbox (pk_test_*) and Live (pk_live_*) credentials.
+ * Sandbox (pk_test_* / rk_test_*) and Live (pk_live_* / rk_live_*) credentials.
  */
 class SystemSettings extends BaseSystemSettings
 {
@@ -48,6 +48,12 @@ class SystemSettings extends BaseSystemSettings
     /** @var Setting */
     public $webhookToleranceSeconds;
 
+    /** @var Setting */
+    public $enabledSiteIds;
+
+    /** @var Setting */
+    public $trackOverpaidAsPaid;
+
     protected function init()
     {
         $this->environment = $this->createEnvironmentSetting();
@@ -56,6 +62,8 @@ class SystemSettings extends BaseSystemSettings
         $this->webhookSecret = $this->createWebhookSecretSetting();
         $this->secondaryWebhookSecret = $this->createSecondaryWebhookSecretSetting();
         $this->webhookToleranceSeconds = $this->createWebhookToleranceSecondsSetting();
+        $this->enabledSiteIds = $this->createEnabledSiteIdsSetting();
+        $this->trackOverpaidAsPaid = $this->createTrackOverpaidAsPaidSetting();
     }
 
     public function getEnvironment(): string
@@ -68,7 +76,10 @@ class SystemSettings extends BaseSystemSettings
     public function getWebhookToleranceSeconds(): int
     {
         $value = (int) $this->webhookToleranceSeconds->getValue();
-        if ($value < 0 || $value > Constants::MAX_WEBHOOK_TOLERANCE_SECONDS) {
+        if (
+            $value < Constants::MIN_WEBHOOK_TOLERANCE_SECONDS
+            || $value > Constants::MAX_WEBHOOK_TOLERANCE_SECONDS
+        ) {
             return Constants::DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
         }
 
@@ -76,7 +87,50 @@ class SystemSettings extends BaseSystemSettings
     }
 
     /**
-     * Return active non-empty webhook signing secrets (primary + optional secondary for 24h rotation).
+     * Return optional allowlist of Matomo site IDs permitted to ingest Paymos webhooks.
+     * An empty list means all Matomo sites are allowed.
+     *
+     * @return list<int>
+     */
+    public function getEnabledSiteIds(): array
+    {
+        $raw = trim((string) $this->enabledSiteIds->getValue());
+        if ($raw === '') {
+            return [];
+        }
+
+        $ids = [];
+        foreach (explode(',', $raw) as $part) {
+            $trimmed = trim($part);
+            if ($trimmed === '') {
+                continue;
+            }
+            $parsed = filter_var($trimmed, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (is_int($parsed)) {
+                $ids[] = $parsed;
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    public function isSiteEnabled(int $siteId): bool
+    {
+        if ($siteId < 1) {
+            return false;
+        }
+        $allowed = $this->getEnabledSiteIds();
+
+        return $allowed === [] || in_array($siteId, $allowed, true);
+    }
+
+    public function isTrackOverpaidAsPaidEnabled(): bool
+    {
+        return (bool) $this->trackOverpaidAsPaid->getValue();
+    }
+
+    /**
+     * Return active non-empty webhook signing secrets (primary + optional previous/secondary for 24h rotation).
      *
      * @return list<string>
      */
@@ -171,7 +225,13 @@ class SystemSettings extends BaseSystemSettings
                         throw new Exception(Piwik::translate('PaymosPayments_InvalidApiKeyError'));
                     }
                     $clean = trim($raw);
-                    if ($clean !== '' && preg_match('/[\s:]/', $clean) === 1) {
+                    if ($clean === '') {
+                        return;
+                    }
+                    if (Constants::isWidgetKey($clean)) {
+                        throw new Exception(Piwik::translate('PaymosPayments_WidgetKeyNotAllowedError'));
+                    }
+                    if (!Constants::isValidApiKeyFormat($clean)) {
                         throw new Exception(Piwik::translate('PaymosPayments_InvalidApiKeyError'));
                     }
                 };
@@ -267,12 +327,65 @@ class SystemSettings extends BaseSystemSettings
                         : filter_var(
                             $value,
                             FILTER_VALIDATE_INT,
-                            ['options' => ['min_range' => 0, 'max_range' => Constants::MAX_WEBHOOK_TOLERANCE_SECONDS]]
+                            [
+                                'options' => [
+                                    'min_range' => Constants::MIN_WEBHOOK_TOLERANCE_SECONDS,
+                                    'max_range' => Constants::MAX_WEBHOOK_TOLERANCE_SECONDS,
+                                ],
+                            ]
                         );
                     if ($parsed === false) {
                         throw new Exception(Piwik::translate('PaymosPayments_InvalidWebhookToleranceError'));
                     }
                 };
+            }
+        );
+    }
+
+    private function createEnabledSiteIdsSetting(): Setting
+    {
+        return $this->makeSetting(
+            'enabledSiteIds',
+            '',
+            FieldConfig::TYPE_STRING,
+            static function (FieldConfig $field): void {
+                $field->title = Piwik::translate('PaymosPayments_EnabledSiteIdsTitle');
+                $field->uiControl = FieldConfig::UI_CONTROL_TEXT;
+                $field->description = Piwik::translate('PaymosPayments_EnabledSiteIdsDescription');
+                $field->validate = static function ($value): void {
+                    $raw = (string) $value;
+                    if (preg_match('/[\x00-\x1F\x7F]/', $raw) === 1) {
+                        throw new Exception(Piwik::translate('PaymosPayments_InvalidEnabledSiteIdsError'));
+                    }
+                    $clean = trim($raw);
+                    if ($clean === '') {
+                        return;
+                    }
+                    foreach (explode(',', $clean) as $part) {
+                        $token = trim($part);
+                        if (
+                            $token === ''
+                            || preg_match('/^[1-9][0-9]{0,9}$/', $token) !== 1
+                            || filter_var($token, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false
+                        ) {
+                            throw new Exception(Piwik::translate('PaymosPayments_InvalidEnabledSiteIdsError'));
+                        }
+                    }
+                };
+            }
+        );
+    }
+
+    private function createTrackOverpaidAsPaidSetting(): Setting
+    {
+        return $this->makeSetting(
+            'trackOverpaidAsPaid',
+            true,
+            FieldConfig::TYPE_BOOL,
+            static function (FieldConfig $field): void {
+                $field->title = Piwik::translate('PaymosPayments_TrackOverpaidAsPaidTitle');
+                $field->uiControl = FieldConfig::UI_CONTROL_CHECKBOX;
+                $field->description = Piwik::translate('PaymosPayments_TrackOverpaidAsPaidDescription');
             }
         );
     }

@@ -19,7 +19,10 @@ jobs:
         with:
           php-version: ${{ matrix.php-version }}
           extensions: curl, hash, json, mbstring
-          tools: phpunit:10
+          tools: composer
+
+      - name: Validate composer.json
+        run: composer validate --strict
 
       - name: Lint every PHP file
         run: |
@@ -28,7 +31,7 @@ jobs:
             php -l "$file"
           done < <(find . -type f -name '*.php' -not -path './vendor/*' -print0)
 
-      - name: Validate Matomo Marketplace manifest, translations, license, and cover image
+      - name: Validate Matomo Marketplace manifest, translations, template, license, and cover image
         run: |
           php -r '
             $manifest = json_decode(file_get_contents("plugin.json"), true, 32, JSON_THROW_ON_ERROR);
@@ -40,8 +43,8 @@ jobs:
               fwrite(STDERR, "plugin.json name contains forbidden Matomo Marketplace word\n");
               exit(1);
             }
-            if (!preg_match("/^\d+\.\d+\.\d+$/", (string) ($manifest["version"] ?? ""))) {
-              fwrite(STDERR, "plugin.json version must be strict SemVer\n");
+            if (($manifest["version"] ?? "") !== "5.0.0" || !preg_match("/^\d+\.\d+\.\d+$/", (string) ($manifest["version"] ?? ""))) {
+              fwrite(STDERR, "plugin.json version must be strict SemVer 5.0.0\n");
               exit(1);
             }
             if (!is_string($manifest["description"] ?? null) || strlen($manifest["description"]) > 150) {
@@ -56,8 +59,8 @@ jobs:
               fwrite(STDERR, "Unexpected require constraints in plugin.json\n");
               exit(1);
             }
-            if (($manifest["theme"] ?? null) !== false || ($manifest["stylesheet"] ?? null) !== "") {
-              fwrite(STDERR, "Expected theme=false and empty stylesheet in plugin.json\n");
+            if (($manifest["theme"] ?? null) !== false || ($manifest["stylesheet"] ?? null) !== "" || ($manifest["wordpress-compatible"] ?? null) !== false) {
+              fwrite(STDERR, "Expected theme=false, empty stylesheet, and wordpress-compatible=false in plugin.json\n");
               exit(1);
             }
             foreach ($manifest["keywords"] ?? [] as $kw) {
@@ -66,14 +69,30 @@ jobs:
                 exit(1);
               }
             }
-            json_decode(file_get_contents("lang/en.json"), true, 16, JSON_THROW_ON_ERROR);
+            $lang = json_decode(file_get_contents("lang/en.json"), true, 16, JSON_THROW_ON_ERROR);
+            if (!is_array($lang["PaymosPayments"] ?? null)) {
+              fwrite(STDERR, "Missing PaymosPayments namespace in lang/en.json\n");
+              exit(1);
+            }
+            $twig = file_get_contents("templates/index.twig");
+            if ($twig === false || str_contains($twig, "|raw") || stripos($twig, "<script") !== false) {
+              fwrite(STDERR, "templates/index.twig missing or contains unsafe raw/script directives\n");
+              exit(1);
+            }
             $hdr = file_get_contents("screenshots/_cover.png", false, null, 0, 24);
             $dims = unpack("Nwidth/Nheight", substr((string) $hdr, 16, 8));
             if (($dims["width"] ?? 0) !== 880 || ($dims["height"] ?? 0) !== 480) {
               fwrite(STDERR, "screenshots/_cover.png must be exact 880x480 PNG\n");
               exit(1);
             }
+            echo "Validated plugin.json, lang/en.json, templates/index.twig, and cover PNG.\n";
           '
 
+      - name: Run standalone zero-dependency test runner (before Composer install)
+        run: php tests/run.php
+
+      - name: Install dev dependencies (PHPUnit 10)
+        run: composer install --no-interaction --prefer-dist --no-progress
+
       - name: Run PHPUnit 10 conformance and unit test suite
-        run: phpunit --configuration phpunit.xml.dist
+        run: composer test

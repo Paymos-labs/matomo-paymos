@@ -55,7 +55,7 @@ class VerifyWebhook extends ConsoleCommand
         $this->addOptionalValueOption(
             'payload-file',
             null,
-            'Path to a local file containing the raw webhook JSON body (up to 256 KiB).'
+            'Path to a local file containing the raw webhook JSON body (up to 2 MiB).'
         );
         $this->addOptionalValueOption(
             'secret',
@@ -65,7 +65,7 @@ class VerifyWebhook extends ConsoleCommand
         $this->addOptionalValueOption(
             'tolerance',
             null,
-            'Replay tolerance window in seconds (0-86400).',
+            'Replay tolerance window in seconds (1-3600).',
             (string) Constants::DEFAULT_WEBHOOK_TOLERANCE_SECONDS
         );
         $this->addOptionalValueOption(
@@ -104,7 +104,7 @@ class VerifyWebhook extends ConsoleCommand
             }
             $fileSize = filesize($resolvedPath);
             if ($fileSize === false || $fileSize > Constants::MAX_WEBHOOK_BODY_BYTES) {
-                $output->writeln('<error>Payload file exceeds 256 KiB safety limit.</error>');
+                $output->writeln('<error>Payload file exceeds 2 MiB safety limit.</error>');
 
                 return self::FAILURE;
             }
@@ -126,7 +126,12 @@ class VerifyWebhook extends ConsoleCommand
         $tolerance = filter_var(
             $toleranceOption,
             FILTER_VALIDATE_INT,
-            ['options' => ['min_range' => 0, 'max_range' => Constants::MAX_WEBHOOK_TOLERANCE_SECONDS]]
+            [
+                'options' => [
+                    'min_range' => Constants::MIN_WEBHOOK_TOLERANCE_SECONDS,
+                    'max_range' => Constants::MAX_WEBHOOK_TOLERANCE_SECONDS,
+                ],
+            ]
         );
         if (!is_int($tolerance)) {
             $output->writeln('<error>Invalid --tolerance value.</error>');

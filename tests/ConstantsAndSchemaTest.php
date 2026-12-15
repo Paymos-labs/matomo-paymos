@@ -94,7 +94,29 @@ final class ConstantsAndSchemaTest extends TestCase
         }
     }
 
-    public function testPluginJsonPassesStrictMatomoMarketplaceValidation(): void
+    public function testApiKeyClassifierAcceptsCanonicalAndRejectsWidgetOrMalformedKeys(): void
+    {
+        self::assertSame(['role' => 'payment', 'environment' => 'live'], Constants::classifyApiKey('pk_live_abc123'));
+        self::assertSame(['role' => 'payment', 'environment' => 'sandbox'], Constants::classifyApiKey('pk_test_abc123'));
+        self::assertSame(['role' => 'payout', 'environment' => 'live'], Constants::classifyApiKey('rk_live_abc123'));
+        self::assertSame(['role' => 'payout', 'environment' => 'sandbox'], Constants::classifyApiKey('rk_test_abc123'));
+
+        self::assertTrue(Constants::isPaymentApiKey('pk_live_abc123'));
+        self::assertFalse(Constants::isPaymentApiKey('rk_live_abc123'));
+        self::assertTrue(Constants::isPayoutApiKey('rk_test_abc123'));
+        self::assertFalse(Constants::isPayoutApiKey('pk_test_abc123'));
+
+        self::assertTrue(Constants::isWidgetKey('wgt_public_123'));
+        self::assertNull(Constants::classifyApiKey('wgt_public_123'));
+        self::assertNull(Constants::classifyApiKey('sk_live_secret123'));
+        self::assertNull(Constants::classifyApiKey('unknown_key_123'));
+        self::assertNull(Constants::classifyApiKey("pk_live_bad\r\n"));
+        self::assertNull(Constants::classifyApiKey('pk_live_bad:colon'));
+        self::assertNull(Constants::classifyApiKey('pk_live_bad space'));
+        self::assertNull(Constants::classifyApiKey(''));
+    }
+
+    public function testPluginJsonAndComposerJsonPassStrictMatomoMarketplaceValidation(): void
     {
         $pluginRoot = dirname(__DIR__);
         $raw = file_get_contents($pluginRoot . '/plugin.json');
@@ -106,13 +128,15 @@ final class ConstantsAndSchemaTest extends TestCase
         self::assertMatchesRegularExpression('/^[A-Z][A-Za-z0-9]{1,59}$/', (string) $manifest['name']);
         self::assertDoesNotMatchRegularExpression('/matomo|piwik|core|analytics/i', (string) $manifest['name']);
 
-        self::assertMatchesRegularExpression('/^\d+\.\d+\.\d+$/', (string) $manifest['version']);
+        self::assertSame('5.0.0', $manifest['version']);
+        self::assertSame(Constants::PLUGIN_VERSION, $manifest['version']);
         self::assertIsString($manifest['description']);
         self::assertLessThanOrEqual(150, strlen($manifest['description']));
         self::assertSame('GPL-3.0+', $manifest['license']);
         self::assertSame('https://paymos.io/docs/overview', $manifest['homepage']);
         self::assertFalse($manifest['theme']);
         self::assertSame('', $manifest['stylesheet']);
+        self::assertFalse($manifest['wordpress-compatible']);
 
         self::assertIsArray($manifest['require']);
         self::assertSame('>=5.0.0-b1,<6.0.0-b1', $manifest['require']['matomo']);
@@ -127,17 +151,31 @@ final class ConstantsAndSchemaTest extends TestCase
 
         self::assertIsArray($manifest['authors']);
         self::assertSame('Paymos Labs', $manifest['authors'][0]['name']);
-        self::assertSame('alex@paymos.io', $manifest['authors'][0]['email']);
+        self::assertSame('support@paymos.io', $manifest['authors'][0]['email']);
         self::assertSame('https://paymos.io', $manifest['authors'][0]['homepage']);
 
         self::assertIsArray($manifest['support']);
         self::assertSame('support@paymos.io', $manifest['support']['email']);
         self::assertSame('https://github.com/Paymos-labs/matomo-paymos/issues', $manifest['support']['issues']);
         self::assertSame('https://github.com/Paymos-labs/matomo-paymos', $manifest['support']['source']);
-        self::assertSame('https://paymos.io/docs/overview', $manifest['support']['docs']);
+        self::assertSame('https://paymos.io/docs/webhooks/verify', $manifest['support']['docs']);
+
+        // Validate composer.json has zero third-party runtime dependencies
+        $composerRaw = file_get_contents($pluginRoot . '/composer.json');
+        self::assertIsString($composerRaw);
+        /** @var array<string, mixed> $composer */
+        $composer = json_decode($composerRaw, true, 32, JSON_THROW_ON_ERROR);
+        self::assertSame('GPL-3.0-or-later', $composer['license']);
+        self::assertIsArray($composer['require']);
+        foreach (array_keys($composer['require']) as $dep) {
+            self::assertTrue(
+                $dep === 'php' || str_starts_with((string) $dep, 'ext-'),
+                "Zero third-party runtime dependencies allowed; found {$dep}"
+            );
+        }
     }
 
-    public function testLicenseReadmeLangAndExactCoverDimensions(): void
+    public function testLicenseReadmeTwigLangCompletenessAndExactCoverDimensions(): void
     {
         $pluginRoot = dirname(__DIR__);
 
@@ -145,19 +183,70 @@ final class ConstantsAndSchemaTest extends TestCase
         self::assertIsString($license);
         self::assertStringContainsString('GNU GENERAL PUBLIC LICENSE', $license);
         self::assertStringContainsString('Version 3, 29 June 2007', $license);
+        self::assertStringContainsString('PaymosPayments  Copyright (C) 2026  Paymos Labs', $license);
+        self::assertStringNotContainsString('Matomo.org', $license);
         self::assertGreaterThan(30000, strlen($license));
 
         $readme = file_get_contents($pluginRoot . '/README.md');
         self::assertIsString($readme);
-        foreach (['## Description', '## Features', '## Installation', '## Configuration', '## Security & Privacy', '## Documentation'] as $heading) {
-            self::assertStringContainsString($heading, $readme);
+        foreach ([
+            '## Description',
+            '## Features',
+            '## Ecommerce Event Mapping',
+            '## Webhook Verification Flow',
+            '## Installation',
+            '## Configuration',
+            '## Privacy & Zero Phoning Home',
+            '## Documentation & Links',
+            'https://paymos.io/docs/overview',
+            'https://paymos.io/docs/webhooks',
+            'https://paymos.io/docs/webhooks/verify',
+            'https://paymos.io/docs/server-sdks',
+            'https://paymos.io/docs/supported-currencies',
+            'https://paymos.io/docs/testing',
+            'https://paymos.io/docs/errors/codes',
+            'https://paymos.io/pricing',
+        ] as $needle) {
+            self::assertStringContainsString($needle, $readme);
         }
 
+        // Validate Twig template security (zero |raw or inline scripts)
+        $twigPath = $pluginRoot . '/templates/index.twig';
+        self::assertFileExists($twigPath);
+        $twig = file_get_contents($twigPath);
+        self::assertIsString($twig);
+        self::assertStringNotContainsString('|raw', $twig);
+        self::assertDoesNotMatchRegularExpression('/<script\b|javascript:/i', $twig);
+
+        // Validate lang/en.json completeness against EVERY PaymosPayments_* key referenced in PHP & Twig
         $langRaw = file_get_contents($pluginRoot . '/lang/en.json');
         self::assertIsString($langRaw);
+        /** @var array<string, mixed> $lang */
         $lang = json_decode($langRaw, true, 16, JSON_THROW_ON_ERROR);
         self::assertIsArray($lang['PaymosPayments'] ?? null);
-        self::assertArrayHasKey('PluginDescription', $lang['PaymosPayments']);
+        /** @var array<string, string> $translations */
+        $translations = $lang['PaymosPayments'];
+
+        $sourceFiles = [
+            $pluginRoot . '/PaymosPayments.php',
+            $pluginRoot . '/SystemSettings.php',
+            $pluginRoot . '/MeasurableSettings.php',
+            $pluginRoot . '/Diagnostic/PaymosDiagnostic.php',
+            $twigPath,
+        ];
+        foreach ($sourceFiles as $file) {
+            $contents = file_get_contents($file);
+            self::assertIsString($contents);
+            preg_match_all('/PaymosPayments_([A-Za-z0-9_]+)/', $contents, $matches);
+            foreach (array_unique($matches[1]) as $key) {
+                self::assertArrayHasKey(
+                    $key,
+                    $translations,
+                    "Missing translation key PaymosPayments_{$key} referenced in " . basename($file)
+                );
+                self::assertNotEmpty(trim((string) $translations[$key]));
+            }
+        }
 
         // Validate screenshots/_cover.png signature and exact 880x480 IHDR dimensions.
         $coverPath = $pluginRoot . '/screenshots/_cover.png';

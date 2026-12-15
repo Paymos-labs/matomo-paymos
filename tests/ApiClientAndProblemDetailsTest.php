@@ -18,11 +18,39 @@ use Piwik\Plugins\PaymosPayments\Lib\ApiClient;
 use Piwik\Plugins\PaymosPayments\Lib\Constants;
 use Piwik\Plugins\PaymosPayments\Lib\PaymosException;
 use Piwik\Plugins\PaymosPayments\Lib\ProblemDetails;
+use Piwik\Plugins\PaymosPayments\Lib\SecretRedactor;
 
 final class ApiClientAndProblemDetailsTest extends TestCase
 {
-    public function testApiClientIsLockedToCanonicalOriginAndHardenedCurlOptions(): void
+    public function testApiClientHostLockAndHardenedCurlOptions(): void
     {
+        foreach ([
+            'http://api.paymos.io',
+            'https://evil.example.com',
+            'https://api.paymos.io:8443',
+            'https://user:pass@api.paymos.io',
+            'https://api.paymos.io/v1',
+            'https://api.paymos.io?foo=bar',
+            "https://api.paymos.io\r\n",
+        ] as $badUrl) {
+            try {
+                new ApiClient('', '', '', 15, null, null, $badUrl);
+                self::fail("Expected PaymosException for disallowed API host: {$badUrl}");
+            } catch (PaymosException $e) {
+                self::assertSame(400, $e->problem->status);
+                self::assertSame('invalid_base_url', $e->problem->code);
+            }
+        }
+
+        // Widget keys (wgt_*) must be rejected at construction
+        try {
+            new ApiClient('wgt_public_abc', 'sk_test_secret');
+            self::fail('Expected PaymosException when constructing ApiClient with wgt_* key.');
+        } catch (PaymosException $e) {
+            self::assertSame(400, $e->problem->status);
+            self::assertSame('widget_key_not_allowed', $e->problem->code);
+        }
+
         $capturedUrl = '';
         $capturedOptions = [];
         $capturedHeaders = [];
@@ -60,12 +88,106 @@ final class ApiClientAndProblemDetailsTest extends TestCase
         self::assertFalse($capturedOptions[CURLOPT_RETURNTRANSFER]);
         self::assertSame(20, $capturedOptions[CURLOPT_TIMEOUT]);
         self::assertSame(10, $capturedOptions[CURLOPT_CONNECTTIMEOUT]);
-        if (defined('CURLPROTO_HTTPS')) {
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            self::assertSame('https', $capturedOptions[CURLOPT_PROTOCOLS_STR]);
+            self::assertArrayNotHasKey(CURLOPT_PROTOCOLS, $capturedOptions);
+        } elseif (defined('CURLPROTO_HTTPS')) {
             self::assertSame(CURLPROTO_HTTPS, $capturedOptions[CURLOPT_PROTOCOLS]);
         }
     }
 
-    public function testGetListCreateAndCancelInvoiceEndpoints(): void
+    public function testTestConnectionVerifiesBothTimeAndAuthenticatedRoleMatchedProbe(): void
+    {
+        // 1. Payment key (pk_test_*) probes GET /v1/time AND authenticated GET /v1/invoices?limit=1
+        $paymentCalls = [];
+        $paymentClient = new ApiClient(
+            'pk_test_conn_key',
+            'sk_test_conn_secret',
+            '',
+            15,
+            static function (string $method, string $url, array $headers) use (&$paymentCalls): array {
+                $paymentCalls[] = ['method' => $method, 'url' => $url, 'headers' => $headers];
+                if ($url === 'https://api.paymos.io/v1/time') {
+                    return ['status' => 200, 'body' => '{"unix_time":1700000002}'];
+                }
+
+                return ['status' => 200, 'body' => '{"items":[],"next_cursor":null}'];
+            },
+            static fn(): int => 1700000000
+        );
+
+        $paymentReport = $paymentClient->testConnection();
+        self::assertTrue($paymentReport['ok']);
+        self::assertTrue($paymentReport['probe_ok']);
+        self::assertSame('payment', $paymentReport['key_role']);
+        self::assertSame('sandbox', $paymentReport['environment']);
+        self::assertSame(2, $paymentReport['clock_skew_seconds']);
+        self::assertSame('GET /v1/invoices?limit=1', $paymentReport['authenticated_probe']);
+        self::assertCount(2, $paymentCalls);
+        self::assertArrayNotHasKey('Authorization', $paymentCalls[0]['headers']);
+        self::assertArrayHasKey('Authorization', $paymentCalls[1]['headers']);
+        self::assertArrayHasKey('X-Request-Timestamp', $paymentCalls[1]['headers']);
+        $paymentReportJson = json_encode($paymentReport, JSON_THROW_ON_ERROR);
+        self::assertStringNotContainsString('pk_test_conn_key', $paymentReportJson);
+        self::assertStringNotContainsString('sk_test_conn_secret', $paymentReportJson);
+
+        // 2. Payout key (rk_live_*) probes GET /v1/time AND authenticated GET /v1/balances (JSON array)
+        $payoutCalls = [];
+        $payoutClient = new ApiClient(
+            'rk_live_conn_key',
+            'sk_live_conn_secret',
+            '',
+            15,
+            static function (string $method, string $url, array $headers) use (&$payoutCalls): array {
+                $payoutCalls[] = ['method' => $method, 'url' => $url, 'headers' => $headers];
+                if ($url === 'https://api.paymos.io/v1/time') {
+                    return ['status' => 200, 'body' => '{"unix_time":1700000000}'];
+                }
+
+                return [
+                    'status' => 200,
+                    'body' => '[{"currency":"USDT","available":"125.50"},{"currency":"USDC","available":"40.00"}]',
+                ];
+            },
+            static fn(): int => 1700000000
+        );
+
+        $payoutReport = $payoutClient->testConnection();
+        self::assertTrue($payoutReport['ok']);
+        self::assertSame('payout', $payoutReport['key_role']);
+        self::assertSame('live', $payoutReport['environment']);
+        self::assertSame('GET /v1/balances', $payoutReport['authenticated_probe']);
+        self::assertSame(2, $payoutReport['balance_asset_count']);
+        self::assertCount(2, $payoutCalls);
+        self::assertSame('https://api.paymos.io/v1/balances', $payoutCalls[1]['url']);
+
+        // Direct getBalances() returns raw JSON array entries with zero fabricated fields
+        $balances = $payoutClient->getBalances();
+        self::assertCount(2, $balances);
+        self::assertSame('USDT', $balances[0]['currency']);
+        self::assertSame('125.50', $balances[0]['available']);
+        self::assertArrayNotHasKey('on_hold', $balances[0]);
+        self::assertArrayNotHasKey('pending', $balances[0]);
+
+        // Cross-role enforcement: pk_* cannot call getBalances(), rk_* cannot call listInvoices()
+        try {
+            $paymentClient->getBalances();
+            self::fail('Expected 403 when calling getBalances() with pk_* payment key.');
+        } catch (PaymosException $e) {
+            self::assertSame(403, $e->problem->status);
+            self::assertSame('invalid_api_key_scope', $e->problem->code);
+        }
+
+        try {
+            $payoutClient->listInvoices();
+            self::fail('Expected 403 when calling listInvoices() with rk_* payout key.');
+        } catch (PaymosException $e) {
+            self::assertSame(403, $e->problem->status);
+            self::assertSame('invalid_api_key_scope', $e->problem->code);
+        }
+    }
+
+    public function testGetListCreateAndBodylessCancelInvoiceEndpoints(): void
     {
         $calls = [];
         $client = new ApiClient(
@@ -80,10 +202,10 @@ final class ApiClientAndProblemDetailsTest extends TestCase
                     return ['status' => 200, 'body' => '{"items":[],"next_cursor":null}'];
                 }
                 if ($method === 'GET') {
-                    return ['status' => 200, 'body' => '{"invoice_id":"inv_12345","status":"paid"}'];
+                    return ['status' => 200, 'body' => '{"invoice_id":"inv_74BPZFhr9qy9Uz2fbRkdJX","status":"paid"}'];
                 }
                 if (str_ends_with($url, '/cancel')) {
-                    return ['status' => 200, 'body' => '{"invoice_id":"inv_12345","status":"cancelled"}'];
+                    return ['status' => 200, 'body' => '{"invoice_id":"inv_74BPZFhr9qy9Uz2fbRkdJX","status":"cancelled"}'];
                 }
 
                 return [
@@ -94,7 +216,7 @@ final class ApiClientAndProblemDetailsTest extends TestCase
             static fn(): int => 1700000000
         );
 
-        $inv = $client->getInvoice('inv_12345');
+        $inv = $client->getInvoice('inv_74BPZFhr9qy9Uz2fbRkdJX');
         self::assertSame('paid', $inv['status']);
 
         $list = $client->listInvoices(['status' => ['paid_over', 'paid'], 'limit' => 50, 'project_id' => 'prj/a']);
@@ -117,11 +239,18 @@ final class ApiClientAndProblemDetailsTest extends TestCase
         ]);
         self::assertSame('inv_new_1', $created['invoice_id']);
 
-        $cancelled = $client->cancelInvoice('inv_12345', 'Customer requested cancellation');
+        // Body-less cancel sends Content-Length: 0 and exact conformance vector empty-body signature
+        $cancelled = $client->cancelInvoice('inv_74BPZFhr9qy9Uz2fbRkdJX');
         self::assertSame('cancelled', $cancelled['status']);
+        self::assertSame('', $calls[3]['body']);
+        self::assertSame('0', $calls[3]['headers']['Content-Length']);
+        self::assertSame(
+            'HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=',
+            $calls[3]['headers']['Authorization']
+        );
     }
 
-    public function testRejectsResponseExceeding4MiBCapAndUntrustedPaymentUrl(): void
+    public function testRejectsResponseExceeding2MiBCapAndUntrustedPaymentUrl(): void
     {
         $oversizedClient = new ApiClient(
             'pk_test_key',
@@ -136,7 +265,7 @@ final class ApiClientAndProblemDetailsTest extends TestCase
 
         try {
             $oversizedClient->getTime();
-            self::fail('Expected PaymosException for >4 MiB API response.');
+            self::fail('Expected PaymosException for >2 MiB API response.');
         } catch (PaymosException $e) {
             self::assertSame(502, $e->problem->status);
             self::assertSame('response_too_large', $e->problem->code);
@@ -197,10 +326,22 @@ final class ApiClientAndProblemDetailsTest extends TestCase
         }
     }
 
-    public function testProblemDetailsRedactsAllSecretsAndUsesRfc9457Headers(): void
+    public function testSecretRedactorAndProblemDetailsRedactAllSecretsAndUseRfc9457Headers(): void
     {
-        $rawDetail = 'Auth failed for pk_live_abc123 sk_live_secret456 rk_test_payout789 whsec_hooksecret000 '
-            . 'Authorization: HMAC-SHA256 pk_live_abc123:XYZ== t=1700000000,v1=' . str_repeat('a', 64);
+        $rawDetail = 'Auth failed for pk_live_abc123 sk_live_secret456 rk_test_payout789 wgt_widget000 whsec_hooksecret000 '
+            . '{"api_secret": "myRawSecret123", "webhook_secret": "rawHookVal456"} '
+            . 'password=superpass Authorization: HMAC-SHA256 pk_live_abc123:XYZ== t=1700000000,v1=' . str_repeat('a', 64);
+
+        $redacted = SecretRedactor::redact($rawDetail);
+        self::assertStringNotContainsString('pk_live_abc123', $redacted);
+        self::assertStringNotContainsString('sk_live_secret456', $redacted);
+        self::assertStringNotContainsString('rk_test_payout789', $redacted);
+        self::assertStringNotContainsString('wgt_widget000', $redacted);
+        self::assertStringNotContainsString('whsec_hooksecret000', $redacted);
+        self::assertStringNotContainsString('myRawSecret123', $redacted);
+        self::assertStringNotContainsString('rawHookVal456', $redacted);
+        self::assertStringNotContainsString('superpass', $redacted);
+        self::assertStringNotContainsString(str_repeat('a', 64), $redacted);
 
         $problem = ProblemDetails::fromCode(401, 'auth_failed', 'Unauthorized', $rawDetail);
         $json = $problem->toJson();
@@ -208,6 +349,7 @@ final class ApiClientAndProblemDetailsTest extends TestCase
         self::assertStringNotContainsString('pk_live_abc123', $json);
         self::assertStringNotContainsString('sk_live_secret456', $json);
         self::assertStringNotContainsString('rk_test_payout789', $json);
+        self::assertStringNotContainsString('wgt_widget000', $json);
         self::assertStringNotContainsString('whsec_hooksecret000', $json);
         self::assertStringNotContainsString(str_repeat('a', 64), $json);
         self::assertStringContainsString('https://paymos.io/docs/errors/codes#auth_failed', $json);

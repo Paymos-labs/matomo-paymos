@@ -25,8 +25,13 @@ use Throwable;
 /**
  * Matomo 5 Reporting API endpoints for PaymosPayments.
  *
- * All methods enforce Matomo access checks and return RFC 9457 ProblemDetails
- * structures on failure without exposing secrets or raw exception details.
+ * Security invariants:
+ * - EVERY public method enforces `Piwik::checkUserHasSuperUserAccess()` as its very first
+ *   statement before inspecting any arguments, credentials, or calling external APIs.
+ * - All failure paths return RFC 9457 ProblemDetails structures without exposing secrets
+ *   or raw exception messages.
+ * - Zero phoning home: outbound calls to https://api.paymos.io occur ONLY when a Super User
+ *   explicitly invokes testConnection(), getServerTime(), or getInvoiceStatus().
  */
 class API extends BaseAPI
 {
@@ -54,15 +59,50 @@ class API extends BaseAPI
     }
 
     /**
-     * Verify a raw Paymos webhook body against its X-Webhook-Signature header and preview
-     * the mapped Matomo Tracking API Ecommerce payload.
+     * On-demand Super User connectivity and HMAC-SHA256 credential diagnostic.
+     *
+     * Verifies BOTH unauthenticated GET /v1/time (server reachability and clock skew)
+     * AND a role-matched authenticated HMAC-SHA256 probe (GET /v1/invoices?limit=1 for
+     * pk_* payment keys, or GET /v1/balances for rk_* payout keys). Never returns raw
+     * API keys, secrets, or signatures.
+     *
+     * @return array<string, mixed>
+     */
+    public function testConnection(): array
+    {
+        Piwik::checkUserHasSuperUserAccess();
+
+        try {
+            return $this->resolveApiClient()->testConnection();
+        } catch (PaymosException $e) {
+            return $e->problem->toArray();
+        } catch (Throwable) {
+            return ProblemDetails::fromCode(
+                502,
+                'connection_test_failed',
+                'Bad Gateway',
+                'Unable to complete Paymos API connectivity check.'
+            )->toArray();
+        }
+    }
+
+    /**
+     * Offline Super User webhook signature verification and Matomo Ecommerce payload preview tool.
+     *
+     * Performs zero outbound network calls and does not mutate Matomo tracking tables.
      *
      * @unsanitized
      *
      * @return array<string, mixed>
      */
-    public function verifyWebhookPayload(string $rawBody, string $signatureHeader, int $idSite = 1): array
-    {
+    public function verifyWebhookSample(
+        string $rawBody,
+        string $signatureHeader,
+        ?int $now = null,
+        int $idSite = 1
+    ): array {
+        Piwik::checkUserHasSuperUserAccess();
+
         if ($idSite < 1) {
             return ProblemDetails::fromCode(
                 400,
@@ -72,14 +112,120 @@ class API extends BaseAPI
             )->toArray();
         }
 
-        Piwik::checkUserHasAdminAccess($idSite);
+        if ($now !== null && $now < 0) {
+            return ProblemDetails::fromCode(
+                400,
+                'invalid_timestamp',
+                'Bad Request',
+                'Optional verification timestamp must be a non-negative Unix epoch.'
+            )->toArray();
+        }
+
+        return $this->runOfflineWebhookPreview($rawBody, $signatureHeader, $idSite, $now);
+    }
+
+    /**
+     * Verify a raw Paymos webhook body against its X-Webhook-Signature header and preview
+     * the mapped Matomo Tracking API Ecommerce payload (Super User access required).
+     *
+     * @unsanitized
+     *
+     * @return array<string, mixed>
+     */
+    public function verifyWebhookPayload(string $rawBody, string $signatureHeader, int $idSite = 1): array
+    {
+        Piwik::checkUserHasSuperUserAccess();
+
+        if ($idSite < 1) {
+            return ProblemDetails::fromCode(
+                400,
+                'invalid_site_id',
+                'Bad Request',
+                'Matomo idSite must be a positive integer.'
+            )->toArray();
+        }
+
+        return $this->runOfflineWebhookPreview($rawBody, $signatureHeader, $idSite, null);
+    }
+
+    /**
+     * Retrieve a Paymos invoice snapshot via GET /v1/invoices/{id} (Super User access required).
+     *
+     * @return array<string, mixed>
+     */
+    public function getInvoiceStatus(string $invoiceId, int $idSite = 1): array
+    {
+        Piwik::checkUserHasSuperUserAccess();
+
+        if ($idSite < 1) {
+            return ProblemDetails::fromCode(
+                400,
+                'invalid_site_id',
+                'Bad Request',
+                'Matomo idSite must be a positive integer.'
+            )->toArray();
+        }
 
         try {
+            return $this->resolveApiClient()->getInvoice($invoiceId);
+        } catch (PaymosException $e) {
+            return $e->problem->toArray();
+        } catch (Throwable) {
+            return ProblemDetails::fromCode(
+                502,
+                'upstream_invoice_lookup_failed',
+                'Bad Gateway',
+                'Unable to retrieve Paymos invoice snapshot.'
+            )->toArray();
+        }
+    }
+
+    /**
+     * Retrieve canonical unauthenticated Paymos server time via GET /v1/time (Super User access required).
+     *
+     * @return array<string, mixed>
+     */
+    public function getServerTime(): array
+    {
+        Piwik::checkUserHasSuperUserAccess();
+
+        try {
+            return $this->resolveApiClient()->getTime();
+        } catch (PaymosException $e) {
+            return $e->problem->toArray();
+        } catch (Throwable) {
+            return ProblemDetails::fromCode(
+                502,
+                'upstream_time_lookup_failed',
+                'Bad Gateway',
+                'Unable to query Paymos server time.'
+            )->toArray();
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function runOfflineWebhookPreview(
+        string $rawBody,
+        string $signatureHeader,
+        int $idSite,
+        ?int $now
+    ): array {
+        try {
             $verifier = $this->resolveVerifier();
-            $event = $verifier->verifyAndParse($rawBody, $signatureHeader);
+            $event = $verifier->verifyAndParse($rawBody, $signatureHeader, $now);
 
             $mapper = $this->mapper ?? new EcommerceMapper();
-            $mapped = $mapper->mapEvent($event, $idSite);
+            $mapperOptions = [
+                'now' => $now ?? time(),
+            ];
+            try {
+                $mapperOptions['trackOverpaidAsPaid'] = $this->resolveSettings()->isTrackOverpaidAsPaidEnabled();
+            } catch (Throwable) {
+                $mapperOptions['trackOverpaidAsPaid'] = true;
+            }
+            $mapped = $mapper->mapEvent($event, $idSite, $mapperOptions);
 
             return [
                 'verified' => true,
@@ -97,61 +243,6 @@ class API extends BaseAPI
                 'webhook_verification_failed',
                 'Internal Server Error',
                 'Unable to verify Paymos webhook payload.'
-            )->toArray();
-        }
-    }
-
-    /**
-     * Retrieve a Paymos invoice snapshot via GET /v1/invoices/{id}.
-     *
-     * @return array<string, mixed>
-     */
-    public function getInvoiceStatus(string $invoiceId, int $idSite = 1): array
-    {
-        if ($idSite < 1) {
-            return ProblemDetails::fromCode(
-                400,
-                'invalid_site_id',
-                'Bad Request',
-                'Matomo idSite must be a positive integer.'
-            )->toArray();
-        }
-
-        Piwik::checkUserHasAdminAccess($idSite);
-
-        try {
-            return $this->resolveApiClient()->getInvoice($invoiceId);
-        } catch (PaymosException $e) {
-            return $e->problem->toArray();
-        } catch (Throwable) {
-            return ProblemDetails::fromCode(
-                502,
-                'upstream_invoice_lookup_failed',
-                'Bad Gateway',
-                'Unable to retrieve Paymos invoice snapshot.'
-            )->toArray();
-        }
-    }
-
-    /**
-     * Retrieve canonical unauthenticated Paymos server time via GET /v1/time.
-     *
-     * @return array<string, mixed>
-     */
-    public function getServerTime(): array
-    {
-        Piwik::checkUserHasSomeAdminAccess();
-
-        try {
-            return $this->resolveApiClient()->getTime();
-        } catch (PaymosException $e) {
-            return $e->problem->toArray();
-        } catch (Throwable) {
-            return ProblemDetails::fromCode(
-                502,
-                'upstream_time_lookup_failed',
-                'Bad Gateway',
-                'Unable to query Paymos server time.'
             )->toArray();
         }
     }
