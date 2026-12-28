@@ -128,7 +128,7 @@ final class ConstantsAndSchemaTest extends TestCase
         self::assertMatchesRegularExpression('/^[A-Z][A-Za-z0-9]{1,59}$/', (string) $manifest['name']);
         self::assertDoesNotMatchRegularExpression('/matomo|piwik|core|analytics/i', (string) $manifest['name']);
 
-        self::assertSame('5.0.0', $manifest['version']);
+        self::assertMatchesRegularExpression('/^5\.\d+\.\d+$/', (string) $manifest['version']);
         self::assertSame(Constants::PLUGIN_VERSION, $manifest['version']);
         self::assertIsString($manifest['description']);
         self::assertLessThanOrEqual(150, strlen($manifest['description']));

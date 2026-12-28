@@ -4,6 +4,10 @@ All notable changes to **PaymosPayments** for Matomo 5 are documented in this fi
 
 ## [Unreleased]
 
+## [5.0.2] - 2026-12-28
+
+- fix(plugins): make CI and tests version-agnostic across 6 Tier-2 mirrors
+
 ## [5.0.1] - 2026-12-28
 
 - fix(plugins): document cross-environment isolation releases for 9 newly onboarded mirrors

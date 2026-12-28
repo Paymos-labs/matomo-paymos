@@ -394,7 +394,7 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         self::assertStringContainsString('@PaymosPayments/index', $rendered);
         self::assertStringContainsString('adminMenu', $rendered);
         self::assertStringContainsString('topMenu', $rendered);
-        self::assertStringContainsString('5.0.0', $rendered);
+        self::assertStringContainsString(Constants::PLUGIN_VERSION, $rendered);
         self::assertStringContainsString('https://api.paymos.io', $rendered);
         self::assertStringContainsString('payment / live', $rendered);
         self::assertStringNotContainsString('pk_live_admin_key_123', $rendered);

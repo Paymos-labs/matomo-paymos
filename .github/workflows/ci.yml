@@ -43,8 +43,8 @@ jobs:
               fwrite(STDERR, "plugin.json name contains forbidden Matomo Marketplace word\n");
               exit(1);
             }
-            if (($manifest["version"] ?? "") !== "5.0.0" || !preg_match("/^\d+\.\d+\.\d+$/", (string) ($manifest["version"] ?? ""))) {
-              fwrite(STDERR, "plugin.json version must be strict SemVer 5.0.0\n");
+            if (!preg_match("/^5\.\d+\.\d+$/", (string) ($manifest["version"] ?? ""))) {
+              fwrite(STDERR, "plugin.json version must be strict Matomo 5 SemVer (5.x.y)\n");
               exit(1);
             }
             if (!is_string($manifest["description"] ?? null) || strlen($manifest["description"]) > 150) {

@@ -20,7 +20,7 @@ namespace Piwik\Plugins\PaymosPayments\Lib;
 final class Constants
 {
     public const PLUGIN_NAME = 'PaymosPayments';
-    public const PLUGIN_VERSION = '5.0.1';
+    public const PLUGIN_VERSION = '5.0.2';
 
     /**
      * Single canonical API origin shared by Live (pk_live_*, rk_live_*)
