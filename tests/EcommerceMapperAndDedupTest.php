@@ -15,10 +15,15 @@ namespace Piwik\Plugins\PaymosPayments\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Piwik\Option;
+use Piwik\Plugins\PaymosPayments\Lib\Constants;
 use Piwik\Plugins\PaymosPayments\Lib\EcommerceMapper;
 use Piwik\Plugins\PaymosPayments\Lib\InMemoryDeduplicationStore;
 use Piwik\Plugins\PaymosPayments\Lib\MatomoOptionDeduplicationStore;
 use Piwik\Plugins\PaymosPayments\Lib\PaymosException;
+use Piwik\Plugins\PaymosPayments\Lib\WebhookProcessor;
+use Piwik\Plugins\PaymosPayments\Lib\WebhookVerifier;
+use Piwik\Plugins\PaymosPayments\SystemSettings;
+use ReflectionProperty;
 use RuntimeException;
 
 final class EcommerceMapperAndDedupTest extends TestCase
@@ -180,6 +185,7 @@ final class EcommerceMapperAndDedupTest extends TestCase
                 'data' => [
                     'invoice_id' => 'inv_skip_1',
                     'status' => 'expired',
+                    'is_test' => false,
                     'order' => ['external_id' => 'ord-skip', 'amount' => '50.00', 'currency' => 'USD'],
                 ],
             ];
@@ -291,6 +297,7 @@ final class EcommerceMapperAndDedupTest extends TestCase
             'data' => [
                 'withdrawal_id' => 'wdr_plain_1',
                 'status' => 'completed',
+                'is_test' => false,
                 'amount' => '250.00',
                 'currency' => 'USDT',
                 'network' => 'TRC20',
@@ -312,6 +319,7 @@ final class EcommerceMapperAndDedupTest extends TestCase
                 'data' => [
                     'invoice_id' => 'inv_bad',
                     'status' => 'paid',
+                    'is_test' => false,
                     'order' => ['external_id' => 'ord-1', 'amount' => $badAmount, 'currency' => 'USD'],
                 ],
             ];
@@ -471,5 +479,130 @@ final class EcommerceMapperAndDedupTest extends TestCase
             self::assertSame(503, $e->problem->status);
             self::assertSame('dedup_lock_unavailable', $e->problem->code);
         }
+    }
+
+    public function testFailsClosedOnMissingNonBoolIsTestSandboxInLiveAndEnvironmentApiKeyMismatch(): void
+    {
+        $mapper = new EcommerceMapper();
+        $basePaid = [
+            'event_id' => 'evt_env_mapper_1',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => 1700000000,
+            'data' => [
+                'invoice_id' => 'inv_env_1',
+                'status' => 'paid',
+                'order' => ['external_id' => 'ord-env-1', 'amount' => '99.00', 'currency' => 'USD'],
+            ],
+        ];
+
+        // 1. Missing, null, integer, or string is_test MUST drop fail-closed even when ignoreTestEvents is false or true
+        foreach ([
+            'missing' => null,
+            'null' => ['is_test' => null],
+            'int_0' => ['is_test' => 0],
+            'int_1' => ['is_test' => 1],
+            'str_false' => ['is_test' => 'false'],
+            'str_true' => ['is_test' => 'true'],
+        ] as $label => $extra) {
+            $ev = $basePaid;
+            if (is_array($extra)) {
+                $ev['data'] = array_merge($ev['data'], $extra);
+            }
+            self::assertNull($mapper->mapEvent($ev, 1, ['now' => 1700000010]), "Missing/non-bool is_test ({$label}) must fail closed");
+            self::assertNull(
+                $mapper->mapEvent($ev, 1, ['now' => 1700000010, 'ignoreTestEvents' => true, 'expectedEnvironment' => 'live']),
+                "Missing/non-bool is_test ({$label}) must fail closed in live mode"
+            );
+        }
+
+        // 2. Sandbox event (is_test: true) dropped when ignoreTestEvents=true or expectedEnvironment='live'
+        $sandboxPaid = $basePaid;
+        $sandboxPaid['data']['is_test'] = true;
+        self::assertNull($mapper->mapEvent($sandboxPaid, 1, ['now' => 1700000010, 'ignoreTestEvents' => true]));
+        self::assertNull($mapper->mapEvent($sandboxPaid, 1, ['now' => 1700000010, 'expectedEnvironment' => 'live']));
+        $mappedSandbox = $mapper->mapEvent($sandboxPaid, 1, ['now' => 1700000010, 'expectedEnvironment' => 'sandbox']);
+        self::assertIsArray($mappedSandbox);
+
+        // 3. Live event (is_test: false) dropped when expectedEnvironment='sandbox'
+        $livePaid = $basePaid;
+        $livePaid['data']['is_test'] = false;
+        self::assertNull($mapper->mapEvent($livePaid, 1, ['now' => 1700000010, 'expectedEnvironment' => 'sandbox']));
+        $mappedLive = $mapper->mapEvent($livePaid, 1, ['now' => 1700000010, 'ignoreTestEvents' => true, 'expectedEnvironment' => 'live']);
+        self::assertIsArray($mappedLive);
+
+        // 4. SystemSettings::save() enforces environment vs apiKey prefix consistency without single-setter deadlock
+        $liveSettings = new SystemSettings();
+        $liveSettings->environment->setValue('live');
+        $liveSettings->apiKey->setValue('pk_test_mismatch_1');
+        $rejectedTestInLive = false;
+        try {
+            $liveSettings->save();
+        } catch (\Exception) {
+            $rejectedTestInLive = true;
+        }
+        self::assertTrue($rejectedTestInLive, 'SystemSettings::save() must reject pk_test_* when environment=live');
+        self::assertSame(0, $liveSettings->saveCalls);
+
+        $sandboxSettings = new SystemSettings();
+        $sandboxSettings->environment->setValue('sandbox');
+        $sandboxSettings->apiKey->setValue('pk_live_mismatch_1');
+        $rejectedLiveInSandbox = false;
+        try {
+            $sandboxSettings->save();
+        } catch (\Exception) {
+            $rejectedLiveInSandbox = true;
+        }
+        self::assertTrue($rejectedLiveInSandbox, 'SystemSettings::save() must reject pk_live_* when environment=sandbox');
+        self::assertSame(0, $sandboxSettings->saveCalls);
+
+        // Switching both fields together before save() succeeds without deadlock
+        $sandboxSettings->apiKey->setValue('pk_test_consistent_1');
+        $sandboxSettings->save();
+        self::assertSame(1, $sandboxSettings->saveCalls);
+        $sandboxSettings->environment->setValue('live');
+        $rejectedEnvFlip = false;
+        try {
+            $sandboxSettings->save();
+        } catch (\Exception) {
+            $rejectedEnvFlip = true;
+        }
+        self::assertTrue($rejectedEnvFlip, 'SystemSettings::save() must reject switching environment to live while pk_test_* is configured');
+        self::assertSame(1, $sandboxSettings->saveCalls);
+
+        $sandboxSettings->apiKey->setValue('pk_live_consistent_1');
+        $sandboxSettings->save();
+        self::assertSame(2, $sandboxSettings->saveCalls);
+        self::assertSame('live', $sandboxSettings->resolveActiveEnvironment());
+
+        // 5. WebhookProcessor fails closed when stored settings have conflicting environment & apiKey
+        $secret = 'whsec_matomo_mismatch_secret';
+        $liveSettings->apiKey->setValue('pk_live_valid_1');
+        $liveSettings->webhookSecret->setValue($secret);
+
+        // Simulate legacy DB row where environment='live' and apiKey='pk_test_legacy' coexist
+        $valProp = new ReflectionProperty($liveSettings->apiKey, 'value');
+        $valProp->setAccessible(true);
+        $valProp->setValue($liveSettings->apiKey, 'pk_test_legacy_mismatch');
+        self::assertNull($liveSettings->resolveActiveEnvironment());
+
+        $dispatched = [];
+        $verifier = new WebhookVerifier($secret, 300, Constants::MAX_WEBHOOK_BODY_BYTES, static fn(): int => 1700000000);
+        $processor = new WebhookProcessor(
+            $liveSettings,
+            $verifier,
+            null,
+            new InMemoryDeduplicationStore(10),
+            static function (array $params) use (&$dispatched): void {
+                $dispatched[] = $params;
+            },
+            static fn(): array => ['projectId' => '', 'enableEcommerceAttribution' => true, 'trackRefunds' => true]
+        );
+        $body = json_encode($livePaid, JSON_THROW_ON_ERROR);
+        $sig = WebhookVerifier::sign($body, $secret, 1700000000);
+        $resp = $processor->handleWebhookRequest('POST', ['X-Webhook-Signature' => $sig], $body, 1, 1700000000);
+        self::assertSame(403, $resp['status']);
+        self::assertSame('environment_mismatch', json_decode($resp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertCount(0, $dispatched);
     }
 }

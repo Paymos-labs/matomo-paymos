@@ -38,6 +38,7 @@ use Piwik\Tracker;
 use Piwik\Tracker\Handler as TrackerHandler;
 use ReflectionClass;
 use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
 
 final class ControllerAndMatomoIntegrationTest extends TestCase
@@ -85,8 +86,12 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $dispatched = [];
         $claimedDuringDispatch = false;
 
+        $liveSettings = new SystemSettings();
+        $liveSettings->environment->setValue('live');
+        $liveSettings->apiKey->setValue('pk_live_ctrl_test');
+
         $processor = new WebhookProcessor(
-            null,
+            $liveSettings,
             $verifier,
             null,
             $store,
@@ -177,7 +182,7 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $attempt = 0;
         $retryDispatched = [];
         $retryProcessor = new WebhookProcessor(
-            null,
+            $liveSettings,
             $verifier,
             null,
             $retryStore,
@@ -513,7 +518,7 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         );
 
         $api = new API(null, $client, $verifier);
-        $body = '{"event_id":"evt_api_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_api_1","status":"paid","order":{"external_id":"ord-api-1","amount":"15.00","currency":"USD"}}}';
+        $body = '{"event_id":"evt_api_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_api_1","status":"paid","is_test":false,"order":{"external_id":"ord-api-1","amount":"15.00","currency":"USD"}}}';
         $sig = WebhookVerifier::sign($body, $secret, 1700000000);
 
         // ALL FIVE public API methods MUST enforce checkUserHasSuperUserAccess() FIRST, even on invalid idSite=0
@@ -604,17 +609,149 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $badResults = $missingCurl->execute();
         self::assertSame(DiagnosticResult::STATUS_ERROR, $badResults[0]->status);
 
-        // Mismatched test key in live environment reports WARNING
+        // Switching environment + apiKey together in a single save MUST succeed in either field order
+        // (no cross-field single-setter deadlock in Matomo 5 SystemSettings).
+        $switchA = new SystemSettings();
+        $switchA->environment->setValue('sandbox');
+        $switchA->apiKey->setValue('pk_test_initial_key');
+        $switchA->save();
+        self::assertSame(1, $switchA->saveCalls);
+        // Order 1: environment first, then apiKey
+        $switchA->environment->setValue('live');
+        $switchA->apiKey->setValue('pk_live_switched_key');
+        $switchA->save();
+        self::assertSame(2, $switchA->saveCalls);
+        self::assertSame('live', $switchA->resolveActiveEnvironment());
+        // Order 2: apiKey first, then environment
+        $switchA->apiKey->setValue('pk_test_switched_back');
+        $switchA->environment->setValue('sandbox');
+        $switchA->save();
+        self::assertSame(3, $switchA->saveCalls);
+        self::assertSame('sandbox', $switchA->resolveActiveEnvironment());
+
+        // Saving mismatched test key in live environment MUST be rejected before parent::save()
         $sys->apiKey->setValue('pk_test_wrong_env_key');
+        $savesBefore = $sys->saveCalls;
+        $rejectedMismatch = false;
+        try {
+            $sys->save();
+        } catch (\Exception) {
+            $rejectedMismatch = true;
+        }
+        self::assertTrue($rejectedMismatch, 'SystemSettings::save() must reject pk_test_* when environment=live');
+        self::assertSame($savesBefore, $sys->saveCalls, 'parent::save() must not be called on environment/key mismatch');
+
+        // Legacy persisted mismatched key in live environment still reports WARNING in PaymosDiagnostic
+        self::assertNull($sys->resolveActiveEnvironment());
         $mismatchResults = $diag->execute();
         self::assertSame(DiagnosticResult::STATUS_WARNING, $mismatchResults[1]->status);
         self::assertStringNotContainsString('pk_test_wrong_env_key', $mismatchResults[1]->comment);
     }
 
+    public function testWebhookProcessorEnforcesStrictBooleanIsTestAndActiveEnvironment(): void
+    {
+        $secret = 'whsec_matomo_env_secret';
+        $liveSettings = new SystemSettings();
+        $liveSettings->environment->setValue('live');
+        $liveSettings->apiKey->setValue('pk_live_env_key');
+        $liveSettings->webhookSecret->setValue($secret);
+
+        $verifier = new WebhookVerifier($secret, 300, Constants::MAX_WEBHOOK_BODY_BYTES, static fn(): int => 1700000000);
+        $store = new InMemoryDeduplicationStore(20);
+        $dispatched = [];
+        $processor = new WebhookProcessor(
+            $liveSettings,
+            $verifier,
+            null,
+            $store,
+            static function (array $params) use (&$dispatched): void {
+                $dispatched[] = $params;
+            },
+            static fn(): array => ['projectId' => 'prj_live_1', 'enableEcommerceAttribution' => true, 'trackRefunds' => true]
+        );
+
+        // 1. Sandbox invoice.paid (is_test: true) in live config -> 403 environment_mismatch, zero dispatches, zero dedup claim
+        $sbBody = json_encode([
+            'event_id' => 'evt_sb_in_live',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => 1700000000,
+            'data' => [
+                'invoice_id' => 'inv_sb_1',
+                'project_id' => 'prj_live_1',
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => ['external_id' => 'ord-sb-1', 'amount' => '50.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $sbSig = WebhookVerifier::sign($sbBody, $secret, 1700000000);
+        $sbResp = $processor->handleWebhookRequest('POST', ['X-Webhook-Signature' => $sbSig], $sbBody, 1, 1700000000);
+        self::assertSame(403, $sbResp['status']);
+        self::assertSame('environment_mismatch', json_decode($sbResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertCount(0, $dispatched);
+        self::assertSame(0, $store->count());
+
+        // 2. Missing, null, int, and string is_test -> 400 invalid_payload, zero dispatches
+        foreach ([
+            ['invoice_id' => 'inv_m1', 'project_id' => 'prj_live_1', 'status' => 'paid', 'order' => ['external_id' => 'o1', 'amount' => '10.00', 'currency' => 'USD']],
+            ['invoice_id' => 'inv_m2', 'project_id' => 'prj_live_1', 'status' => 'paid', 'is_test' => null, 'order' => ['external_id' => 'o2', 'amount' => '10.00', 'currency' => 'USD']],
+            ['invoice_id' => 'inv_m3', 'project_id' => 'prj_live_1', 'status' => 'paid', 'is_test' => 0, 'order' => ['external_id' => 'o3', 'amount' => '10.00', 'currency' => 'USD']],
+            ['invoice_id' => 'inv_m4', 'project_id' => 'prj_live_1', 'status' => 'paid', 'is_test' => 'false', 'order' => ['external_id' => 'o4', 'amount' => '10.00', 'currency' => 'USD']],
+        ] as $idx => $badData) {
+            $badBody = json_encode([
+                'event_id' => 'evt_bad_istest_' . $idx,
+                'event_type' => 'invoice.paid',
+                'version' => 1,
+                'occurred_at' => 1700000000,
+                'data' => $badData,
+            ], JSON_THROW_ON_ERROR);
+            $badSig = WebhookVerifier::sign($badBody, $secret, 1700000000);
+            $badResp = $processor->handleWebhookRequest('POST', ['X-Webhook-Signature' => $badSig], $badBody, 1, 1700000000);
+            self::assertSame(400, $badResp['status'], "Expected 400 for bad is_test case #{$idx}");
+            self::assertSame('invalid_payload', json_decode($badResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        }
+        self::assertCount(0, $dispatched);
+        self::assertSame(0, $store->count());
+
+        // 3. Sandbox config rejects live invoice.paid (is_test: false) -> 403 environment_mismatch
+        $sbSettings = new SystemSettings();
+        $sbSettings->environment->setValue('sandbox');
+        $sbSettings->apiKey->setValue('pk_test_env_key');
+        $sbSettings->webhookSecret->setValue($secret);
+        $sbProc = new WebhookProcessor(
+            $sbSettings,
+            $verifier,
+            null,
+            new InMemoryDeduplicationStore(10),
+            static function (array $params) use (&$dispatched): void {
+                $dispatched[] = $params;
+            },
+            static fn(): array => ['projectId' => 'prj_live_1', 'enableEcommerceAttribution' => true, 'trackRefunds' => true]
+        );
+        $liveBody = json_encode([
+            'event_id' => 'evt_live_in_sb',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => 1700000000,
+            'data' => [
+                'invoice_id' => 'inv_live_2',
+                'project_id' => 'prj_live_1',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'ord-live-2', 'amount' => '50.00', 'currency' => 'USD'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $liveSig = WebhookVerifier::sign($liveBody, $secret, 1700000000);
+        $liveInSbResp = $sbProc->handleWebhookRequest('POST', ['X-Webhook-Signature' => $liveSig], $liveBody, 1, 1700000000);
+        self::assertSame(403, $liveInSbResp['status']);
+        self::assertSame('environment_mismatch', json_decode($liveInSbResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertCount(0, $dispatched);
+    }
+
     public function testConsoleCommandsVerifyWebhookAndCheckTimeWithSettingsAndAuthProbe(): void
     {
         $secret = 'whsec_cli_secret';
-        $body = '{"event_id":"evt_cli_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_cli_1","status":"paid","order":{"external_id":"ord-cli-1","amount":"20.00","currency":"USD"}}}';
+        $body = '{"event_id":"evt_cli_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_cli_1","status":"paid","is_test":false,"order":{"external_id":"ord-cli-1","amount":"20.00","currency":"USD"}}}';
         $sig = WebhookVerifier::sign($body, $secret, 1700000000);
 
         $verifyCmd = new VerifyWebhook();

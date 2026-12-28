@@ -470,12 +470,19 @@ namespace Piwik\Settings\Plugin {
     if (!class_exists(SystemSettings::class)) {
         abstract class SystemSettings
         {
+            public int $saveCalls = 0;
+
             public function __construct()
             {
                 $this->init();
             }
 
             abstract protected function init();
+
+            public function save()
+            {
+                $this->saveCalls++;
+            }
 
             protected function makeSetting(string $name, mixed $defaultValue, string $type, callable $configure): Setting
             {

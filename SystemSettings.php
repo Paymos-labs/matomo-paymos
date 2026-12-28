@@ -73,6 +73,45 @@ class SystemSettings extends BaseSystemSettings
         return in_array($value, Constants::ENVIRONMENTS, true) ? $value : 'sandbox';
     }
 
+    /**
+     * Resolve the active Paymos environment ('sandbox' or 'live') fail-closed.
+     *
+     * Returns null when a non-empty API key is configured whose prefix environment
+     * conflicts with the configured `environment` setting or is invalid.
+     */
+    public function resolveActiveEnvironment(): ?string
+    {
+        $environment = $this->getEnvironment();
+        $apiKey = trim((string) $this->apiKey->getValue());
+        if ($apiKey === '') {
+            return $environment;
+        }
+
+        $classification = Constants::classifyApiKey($apiKey);
+        if ($classification === null || $classification['environment'] !== $environment) {
+            return null;
+        }
+
+        return $environment;
+    }
+
+    /**
+     * Validate cross-field consistency (`environment` <-> `apiKey` prefix) at save time
+     * rather than inside single-field validators so admins can switch between
+     * sandbox (`pk_test_*`) and live (`pk_live_*`) in a single save without deadlocking.
+     */
+    public function save()
+    {
+        if ($this->resolveActiveEnvironment() === null) {
+            throw new Exception(
+                Piwik::translate('PaymosPayments_InvalidApiKeyError')
+                . ' Configured environment is ' . $this->getEnvironment() . '.'
+            );
+        }
+
+        parent::save();
+    }
+
     public function getWebhookToleranceSeconds(): int
     {
         $value = (int) $this->webhookToleranceSeconds->getValue();
@@ -191,7 +230,7 @@ class SystemSettings extends BaseSystemSettings
             'environment',
             'sandbox',
             FieldConfig::TYPE_STRING,
-            static function (FieldConfig $field): void {
+            function (FieldConfig $field): void {
                 $field->title = Piwik::translate('PaymosPayments_EnvironmentTitle');
                 $field->uiControl = FieldConfig::UI_CONTROL_SINGLE_SELECT;
                 $field->availableValues = [
@@ -215,7 +254,7 @@ class SystemSettings extends BaseSystemSettings
             'apiKey',
             '',
             FieldConfig::TYPE_STRING,
-            static function (FieldConfig $field): void {
+            function (FieldConfig $field): void {
                 $field->title = Piwik::translate('PaymosPayments_ApiKeyTitle');
                 $field->uiControl = FieldConfig::UI_CONTROL_TEXT;
                 $field->description = Piwik::translate('PaymosPayments_ApiKeyDescription');
@@ -231,7 +270,7 @@ class SystemSettings extends BaseSystemSettings
                     if (Constants::isWidgetKey($clean)) {
                         throw new Exception(Piwik::translate('PaymosPayments_WidgetKeyNotAllowedError'));
                     }
-                    if (!Constants::isValidApiKeyFormat($clean)) {
+                    if (Constants::classifyApiKey($clean) === null) {
                         throw new Exception(Piwik::translate('PaymosPayments_InvalidApiKeyError'));
                     }
                 };

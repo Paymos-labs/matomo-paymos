@@ -2,6 +2,15 @@
 
 All notable changes to **PaymosPayments** for Matomo 5 are documented in this file.
 
+## [Unreleased]
+
+## [5.0.1] - 2026-12-28
+
+- fix(plugins): document cross-environment isolation releases for 9 newly onboarded mirrors
+
+### Security
+- Enforce strict active-environment (`live` vs `sandbox`) isolation and strict boolean `is_test` verification across `SystemSettings::save()`, `WebhookProcessor`, and ecommerce conversion tracking.
+
 ## 5.0.0
 
 - Released **PaymosPayments `5.0.0`** under **`GPL-3.0+`** for **Matomo 5** (`>=5.0.0-b1,<6.0.0-b1`, PHP `>=8.1.0`, `wordpress-compatible: false`) with zero third-party Composer runtime dependencies.

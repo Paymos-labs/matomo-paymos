@@ -51,6 +51,7 @@ final class EcommerceMapper
      *     trackRefunds?: bool,
      *     trackLatePaymentsAsOrder?: bool,
      *     ignoreTestEvents?: bool,
+     *     expectedEnvironment?: string,
      *     allowHistoricalCdt?: bool,
      *     now?: int,
      *     url?: string,
@@ -106,8 +107,30 @@ final class EcommerceMapper
             );
         }
 
-        if (($options['ignoreTestEvents'] ?? false) === true && ($data['is_test'] ?? false) === true) {
+        $rawIsTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+        if (!is_bool($rawIsTest)) {
             return null;
+        }
+
+        if (($options['ignoreTestEvents'] ?? false) === true && $rawIsTest === true) {
+            return null;
+        }
+
+        if (array_key_exists('expectedEnvironment', $options) && $options['expectedEnvironment'] !== null) {
+            $expectedEnv = is_string($options['expectedEnvironment'])
+                ? strtolower(trim($options['expectedEnvironment']))
+                : '';
+            if ($expectedEnv === 'live') {
+                if ($rawIsTest !== false) {
+                    return null;
+                }
+            } elseif ($expectedEnv === 'sandbox') {
+                if ($rawIsTest !== true) {
+                    return null;
+                }
+            } else {
+                return null;
+            }
         }
 
         if (in_array($eventType, Constants::SETTLED_INVOICE_EVENT_TYPES, true)) {
@@ -300,7 +323,7 @@ final class EcommerceMapper
             'payment_status' => $paymentStatus,
             'invoice_id' => $invoiceId,
             'event_type' => $eventType,
-            'environment' => ($data['is_test'] ?? false) === true ? 'sandbox' : 'live',
+            'environment' => $data['is_test'] === true ? 'sandbox' : 'live',
         ];
         self::applyCustomDimensions($params, $options['customDimensions'] ?? [], $dimensionValues);
 
@@ -378,7 +401,7 @@ final class EcommerceMapper
             'payment_status' => 'paid_late',
             'invoice_id' => $invoiceId,
             'event_type' => 'invoice.paid_late',
-            'environment' => ($data['is_test'] ?? false) === true ? 'sandbox' : 'live',
+            'environment' => $data['is_test'] === true ? 'sandbox' : 'live',
         ];
 
         $clientUid = null;
@@ -540,7 +563,7 @@ final class EcommerceMapper
             'withdrawal_id' => $withdrawalId,
             'refund_mode' => $mode,
             'event_type' => 'withdrawal.completed',
-            'environment' => ($data['is_test'] ?? false) === true ? 'sandbox' : 'live',
+            'environment' => $data['is_test'] === true ? 'sandbox' : 'live',
         ];
         self::applyCustomDimensions($params, $options['customDimensions'] ?? [], $dimensionValues);
 

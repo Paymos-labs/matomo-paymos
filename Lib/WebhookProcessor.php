@@ -183,6 +183,44 @@ final class WebhookProcessor
                 );
             }
 
+            // Fail-closed strict boolean is_test and active environment parity check
+            // (validates both environment setting and configured API key prefix).
+            $eventData = is_array($event['data'] ?? null) ? $event['data'] : [];
+            $rawIsTest = array_key_exists('is_test', $eventData) ? $eventData['is_test'] : null;
+            if (!is_bool($rawIsTest)) {
+                return self::buildProblemResponse(
+                    ProblemDetails::fromCode(
+                        400,
+                        'invalid_payload',
+                        'Bad Request',
+                        'Webhook data.is_test must be an explicit boolean.'
+                    )
+                );
+            }
+
+            $activeEnvironment = $systemSettings->resolveActiveEnvironment();
+            if ($activeEnvironment === null) {
+                return self::buildProblemResponse(
+                    ProblemDetails::fromCode(
+                        403,
+                        'environment_mismatch',
+                        'Forbidden',
+                        'Configured Paymos environment conflicts with the configured API key prefix.'
+                    )
+                );
+            }
+
+            if ($rawIsTest !== ($activeEnvironment === 'sandbox')) {
+                return self::buildProblemResponse(
+                    ProblemDetails::fromCode(
+                        403,
+                        'environment_mismatch',
+                        'Forbidden',
+                        'Webhook event environment does not match the active Paymos environment.'
+                    )
+                );
+            }
+
             $store = $this->resolveDedupStore();
             // Claim-before-dispatch closes concurrent duplicate TOCTOU races; if mapping or
             // tracking throws below, we release the key so Paymos retries can succeed cleanly.
@@ -197,6 +235,8 @@ final class WebhookProcessor
 
             try {
                 $mapperOptions = $siteOptions;
+                $mapperOptions['expectedEnvironment'] = $activeEnvironment;
+                $mapperOptions['ignoreTestEvents'] = ($activeEnvironment === 'live');
                 if (!isset($mapperOptions['now'])) {
                     $mapperOptions['now'] = $now ?? time();
                 }
