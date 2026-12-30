@@ -19,6 +19,7 @@ use Piwik\Plugins\PaymosPayments\Lib\Constants;
 use Piwik\Plugins\PaymosPayments\Lib\PaymosException;
 use Piwik\Plugins\PaymosPayments\Lib\ProblemDetails;
 use Piwik\Plugins\PaymosPayments\Lib\SecretRedactor;
+use Piwik\Plugins\PaymosPayments\Lib\Signer;
 
 final class ApiClientAndProblemDetailsTest extends TestCase
 {
@@ -187,7 +188,7 @@ final class ApiClientAndProblemDetailsTest extends TestCase
         }
     }
 
-    public function testGetListCreateAndBodylessCancelInvoiceEndpoints(): void
+    public function testGetListCreateAndJsonReasonCancelInvoiceEndpoints(): void
     {
         $calls = [];
         $client = new ApiClient(
@@ -239,15 +240,39 @@ final class ApiClientAndProblemDetailsTest extends TestCase
         ]);
         self::assertSame('inv_new_1', $created['invoice_id']);
 
-        // Body-less cancel sends Content-Length: 0 and exact conformance vector empty-body signature
+        // D8-05: cancelInvoice() always sends JSON {"reason": ...} with Content-Type: application/json and SHA-256 HMAC
         $cancelled = $client->cancelInvoice('inv_74BPZFhr9qy9Uz2fbRkdJX');
         self::assertSame('cancelled', $cancelled['status']);
-        self::assertSame('', $calls[3]['body']);
-        self::assertSame('0', $calls[3]['headers']['Content-Length']);
-        self::assertSame(
-            'HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=',
-            $calls[3]['headers']['Authorization']
+        $expectedDefaultBody = '{"reason":"Cancelled by merchant"}';
+        self::assertSame($expectedDefaultBody, $calls[3]['body']);
+        self::assertSame('application/json; charset=utf-8', $calls[3]['headers']['Content-Type']);
+        self::assertArrayNotHasKey('Content-Length', $calls[3]['headers']);
+        $expectedCancelHeaders = Signer::buildSignedHeaders(
+            'pk_test_key',
+            'sk_test_secret',
+            '1700000000',
+            'POST',
+            '/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel',
+            '',
+            $expectedDefaultBody
         );
+        self::assertSame($expectedCancelHeaders['Authorization'], $calls[3]['headers']['Authorization']);
+
+        // Explicit custom reason is sent verbatim in JSON
+        $client->cancelInvoice('inv_74BPZFhr9qy9Uz2fbRkdJX', 'Duplicate checkout');
+        self::assertSame('{"reason":"Duplicate checkout"}', $calls[4]['body']);
+        self::assertSame('application/json; charset=utf-8', $calls[4]['headers']['Content-Type']);
+
+        // Explicit blank or control-char reason is rejected
+        foreach (['', '   ', "bad\x00reason", "bad\x1Breason"] as $badReason) {
+            $rejected = false;
+            try {
+                $client->cancelInvoice('inv_74BPZFhr9qy9Uz2fbRkdJX', $badReason);
+            } catch (PaymosException $e) {
+                $rejected = ($e->problem->status === 400 && $e->problem->code === 'invalid_cancel_reason');
+            }
+            self::assertTrue($rejected, 'Expected 400 invalid_cancel_reason for bad cancel reason');
+        }
     }
 
     public function testRejectsResponseExceeding2MiBCapAndUntrustedPaymentUrl(): void

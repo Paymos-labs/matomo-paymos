@@ -222,9 +222,12 @@ final class WebhookProcessor
             }
 
             $store = $this->resolveDedupStore();
-            // Claim-before-dispatch closes concurrent duplicate TOCTOU races; if mapping or
-            // tracking throws below, we release the key so Paymos retries can succeed cleanly.
-            if (!$store->claim($dedupKey, 604800, $now)) {
+            // Two-phase commit-aware deduplication:
+            // - committed   => HTTP 200 duplicate (idempotent no-op)
+            // - in_progress => HTTP 409 retryable conflict (never silently drop concurrent deliveries)
+            // - acquired    => dispatch tracking, then commit (7d TTL) or owner-fenced release on failure
+            $acquisition = $store->acquire($dedupKey, DeduplicationStore::DEFAULT_LEASE_SECONDS, $now);
+            if ($acquisition['status'] === DeduplicationStore::STATUS_COMMITTED) {
                 return self::buildJsonResponse(200, [
                     'status' => 'duplicate',
                     'event_id' => $eventId,
@@ -232,7 +235,19 @@ final class WebhookProcessor
                     'tracked' => false,
                 ]);
             }
+            if ($acquisition['status'] === DeduplicationStore::STATUS_IN_PROGRESS) {
+                return self::buildProblemResponse(
+                    ProblemDetails::fromCode(
+                        409,
+                        'webhook_in_progress',
+                        'Conflict',
+                        'Webhook event is currently being processed by another worker; please retry.'
+                    )
+                );
+            }
 
+            $ownerToken = (string) $acquisition['token'];
+            $dispatched = false;
             try {
                 $mapperOptions = $siteOptions;
                 $mapperOptions['expectedEnvironment'] = $activeEnvironment;
@@ -251,8 +266,13 @@ final class WebhookProcessor
                         $this->dispatchToMatomoTracker($mapped);
                     }
                 }
+
+                $dispatched = true;
+                $store->commit($dedupKey, $ownerToken, DeduplicationStore::DEFAULT_COMMIT_TTL_SECONDS, $now);
             } catch (Throwable $e) {
-                $store->release($dedupKey);
+                if (!$dispatched) {
+                    $store->release($dedupKey, $ownerToken);
+                }
                 throw $e;
             }
 

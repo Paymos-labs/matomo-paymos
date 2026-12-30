@@ -25,6 +25,8 @@ namespace Piwik\Plugins\PaymosPayments\Lib;
  */
 final class ApiClient
 {
+    public const DEFAULT_CANCEL_REASON = 'Cancelled by merchant';
+
     private string $apiKey;
     private string $apiSecret;
     private string $defaultProjectId;
@@ -569,7 +571,8 @@ final class ApiClient
     /**
      * Cancel an open invoice via POST /v1/invoices/{id}/cancel (requires payment key pk_*).
      *
-     * When $reason is omitted or null, sends a body-less POST whose canonical body hash is "".
+     * Always sends a JSON object {"reason": ...} with Content-Type: application/json; charset=utf-8
+     * (defaulting to DEFAULT_CANCEL_REASON when $reason is omitted / null).
      *
      * @return array<string, mixed>
      */
@@ -578,7 +581,7 @@ final class ApiClient
         $this->requirePaymentKey();
         $cleanId = self::validateResourceId($invoiceId, 'invoice_id');
 
-        $payload = null;
+        $cleanReason = self::DEFAULT_CANCEL_REASON;
         if ($reason !== null) {
             if (preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', $reason) === 1) {
                 throw PaymosException::fromCode(
@@ -601,13 +604,12 @@ final class ApiClient
                     'reason'
                 );
             }
-            $payload = ['reason' => $cleanReason];
         }
 
         return $this->send(
             'POST',
             '/v1/invoices/' . rawurlencode($cleanId) . '/cancel',
-            $payload,
+            ['reason' => $cleanReason],
             [],
             true
         );

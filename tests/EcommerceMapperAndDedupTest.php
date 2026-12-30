@@ -16,6 +16,7 @@ namespace Piwik\Plugins\PaymosPayments\Tests;
 use PHPUnit\Framework\TestCase;
 use Piwik\Option;
 use Piwik\Plugins\PaymosPayments\Lib\Constants;
+use Piwik\Plugins\PaymosPayments\Lib\DeduplicationStore;
 use Piwik\Plugins\PaymosPayments\Lib\EcommerceMapper;
 use Piwik\Plugins\PaymosPayments\Lib\InMemoryDeduplicationStore;
 use Piwik\Plugins\PaymosPayments\Lib\MatomoOptionDeduplicationStore;
@@ -479,6 +480,94 @@ final class EcommerceMapperAndDedupTest extends TestCase
             self::assertSame(503, $e->problem->status);
             self::assertSame('dedup_lock_unavailable', $e->problem->code);
         }
+
+        // D8-05: Two-phase commit-aware acquire / commit / owner-fenced release across BOTH stores
+        $optBacking = [];
+        $stores = [
+            'memory' => new InMemoryDeduplicationStore(10),
+            'option' => new MatomoOptionDeduplicationStore(
+                'PaymosPayments.TwoPhaseTest',
+                10,
+                static function (string $name) use (&$optBacking): string|false {
+                    return $optBacking[$name] ?? false;
+                },
+                static function (string $name, string $val) use (&$optBacking): void {
+                    $optBacking[$name] = $val;
+                }
+            ),
+        ];
+
+        foreach ($stores as $label => $twoPhaseStore) {
+            // 1. Worker A acquires in_progress lease (60s)
+            $acqA = $twoPhaseStore->acquire('evt:two-phase', 60, 5000);
+            self::assertSame(DeduplicationStore::STATUS_ACQUIRED, $acqA['status'], "{$label}: first acquire must succeed");
+            self::assertIsString($acqA['token']);
+            self::assertTrue($twoPhaseStore->has('evt:two-phase', 5010), "{$label}: in_progress lease must be visible in has()");
+
+            // 2. Concurrent Worker B sees in_progress (NOT committed!)
+            $acqB = $twoPhaseStore->acquire('evt:two-phase', 60, 5010);
+            self::assertSame(DeduplicationStore::STATUS_IN_PROGRESS, $acqB['status'], "{$label}: concurrent retry must see in_progress");
+            self::assertNull($acqB['token']);
+
+            // 3. Stalled Worker A lease expires at t=5061; Worker C reclaims with new owner token
+            $acqC = $twoPhaseStore->acquire('evt:two-phase', 60, 5061);
+            self::assertSame(DeduplicationStore::STATUS_ACQUIRED, $acqC['status'], "{$label}: expired lease must be reclaimable");
+            self::assertIsString($acqC['token']);
+            self::assertTrue($acqC['token'] !== $acqA['token']);
+
+            // 4. Stalled Worker A calling owner-fenced release() or commit() MUST NOT delete/overwrite Worker C's lease
+            $twoPhaseStore->release('evt:two-phase', $acqA['token']);
+            self::assertSame(
+                DeduplicationStore::STATUS_IN_PROGRESS,
+                $twoPhaseStore->acquire('evt:two-phase', 60, 5070)['status'],
+                "{$label}: wrong-owner release must not delete active lease"
+            );
+            self::assertFalse(
+                $twoPhaseStore->commit('evt:two-phase', $acqA['token'], 604800, 5070),
+                "{$label}: wrong-owner commit must fail"
+            );
+
+            // 5. Worker C commits -> 7d TTL; subsequent acquire sees committed; owner-fenced release NEVER deletes committed
+            self::assertTrue($twoPhaseStore->commit('evt:two-phase', $acqC['token'], 604800, 5075));
+            self::assertSame(
+                DeduplicationStore::STATUS_COMMITTED,
+                $twoPhaseStore->acquire('evt:two-phase', 60, 5080)['status'],
+                "{$label}: committed key must return STATUS_COMMITTED"
+            );
+            $twoPhaseStore->release('evt:two-phase', $acqC['token']);
+            self::assertSame(
+                DeduplicationStore::STATUS_COMMITTED,
+                $twoPhaseStore->acquire('evt:two-phase', 60, 5090)['status'],
+                "{$label}: owner-fenced release must never delete committed key"
+            );
+
+            // 6. Owner-fenced release of active in_progress lease works cleanly on failure
+            $acqFail = $twoPhaseStore->acquire('evt:fail-release', 60, 5100);
+            self::assertSame(DeduplicationStore::STATUS_ACQUIRED, $acqFail['status']);
+            $twoPhaseStore->release('evt:fail-release', $acqFail['token']);
+            self::assertFalse($twoPhaseStore->has('evt:fail-release', 5101));
+            self::assertSame(
+                DeduplicationStore::STATUS_ACQUIRED,
+                $twoPhaseStore->acquire('evt:fail-release', 60, 5101)['status'],
+                "{$label}: released lease must be immediately re-acquirable"
+            );
+        }
+
+        // Legacy bare-int JSON option entry upgrades seamlessly as committed
+        $legacyHash = hash('sha256', 'evt:legacy-int');
+        $legacyBacking = ['PaymosPayments.LegacyUpgrade' => json_encode([$legacyHash => 600000], JSON_THROW_ON_ERROR)];
+        $legacyStore = new MatomoOptionDeduplicationStore(
+            'PaymosPayments.LegacyUpgrade',
+            10,
+            static fn(string $name): string|false => $legacyBacking[$name] ?? false,
+            static function (string $name, string $val) use (&$legacyBacking): void {
+                $legacyBacking[$name] = $val;
+            }
+        );
+        self::assertSame(
+            DeduplicationStore::STATUS_COMMITTED,
+            $legacyStore->acquire('evt:legacy-int', 60, 5000)['status']
+        );
     }
 
     public function testFailsClosedOnMissingNonBoolIsTestSandboxInLiveAndEnvironmentApiKeyMismatch(): void

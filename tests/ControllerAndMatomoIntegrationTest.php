@@ -219,6 +219,56 @@ final class ControllerAndMatomoIntegrationTest extends TestCase
         $retryJson = json_decode($retryOk['body'], true, 16, JSON_THROW_ON_ERROR);
         self::assertSame('accepted', $retryJson['status']);
         self::assertCount(1, $retryDispatched);
+
+        // 7. D8-05: Concurrent in-flight delivery receives HTTP 409 webhook_in_progress (NOT 200 duplicate);
+        //    after Worker A commits, subsequent replay receives HTTP 200 duplicate!
+        $concurrentStore = new InMemoryDeduplicationStore(10);
+        $concurrentResp = null;
+        $concurrentDispatched = [];
+        $concurrentProcessor = null;
+        $concurrentProcessor = new WebhookProcessor(
+            $liveSettings,
+            $verifier,
+            null,
+            $concurrentStore,
+            static function (array $params) use (&$concurrentDispatched, &$concurrentResp, &$concurrentProcessor, $validSig, $body): void {
+                // Simulate concurrent delivery arriving while Worker A is still dispatching
+                $concurrentResp = $concurrentProcessor->handleWebhookRequest(
+                    'POST',
+                    ['X-Webhook-Signature' => $validSig],
+                    $body,
+                    1,
+                    1700000001
+                );
+                $concurrentDispatched[] = $params;
+            },
+            static fn(): array => ['projectId' => '', 'enableEcommerceAttribution' => true, 'trackRefunds' => true]
+        );
+
+        $firstInFlight = $concurrentProcessor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            1,
+            1700000000
+        );
+        self::assertSame(200, $firstInFlight['status']);
+        self::assertIsArray($concurrentResp);
+        self::assertSame(409, $concurrentResp['status'], 'Concurrent in-flight webhook must receive HTTP 409, not 200 duplicate');
+        self::assertSame('webhook_in_progress', json_decode($concurrentResp['body'], true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertCount(1, $concurrentDispatched);
+
+        // After Worker A commits, replay returns 200 duplicate
+        $postCommitReplay = $concurrentProcessor->handleWebhookRequest(
+            'POST',
+            ['X-Webhook-Signature' => $validSig],
+            $body,
+            1,
+            1700000002
+        );
+        self::assertSame(200, $postCommitReplay['status']);
+        self::assertSame('duplicate', json_decode($postCommitReplay['body'], true, 16, JSON_THROW_ON_ERROR)['status']);
+        self::assertCount(1, $concurrentDispatched);
     }
 
     public function testWebhookProcessorSuperUserSiteCheckNotFoundEnabledSiteIdsAndSilentTrackerDispatch(): void

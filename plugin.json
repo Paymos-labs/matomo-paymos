@@ -1,6 +1,6 @@
 {
   "name": "PaymosPayments",
-  "version": "5.0.2",
+  "version": "5.0.3",
   "description": "Verify Paymos webhooks (X-Webhook-Signature) and map settled USDT, USDC, USD1, DAI & XAUT invoices into Matomo Ecommerce conversions.",
   "keywords": [
     "ecommerce",
